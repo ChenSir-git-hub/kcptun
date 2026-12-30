@@ -12,7 +12,24 @@ permissions:
   contents: write
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v6
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Vet and test
+        run: |
+          go vet -mod=vendor ./...
+          go test -mod=vendor -race ./...
+
   build:
+    needs: test
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -50,25 +67,24 @@ jobs:
           GOARM: ${{ matrix.goarm }}
           CGO_ENABLED: 0
         run: |
-          suffix="${{ matrix.goos }}_${{ matrix.goarch }}"
-          if [ -n "${{ matrix.goarm }}" ]; then
-            suffix="${suffix}v${{ matrix.goarm }}"
-          fi
+          arch_suffix="${{ matrix.goarch }}${{ matrix.goarm }}"
+          bin_suffix="${{ matrix.goos }}_${arch_suffix}"
+          archive_name="kcptun-${{ matrix.goos }}-${arch_suffix}-${{ steps.version.outputs.version }}.tar.gz"
 
-          mkdir -p dist
+          mkdir -p build
           go build -mod=vendor -ldflags "-X main.VERSION=${{ steps.version.outputs.version }} -s -w" \
-            -o dist/client_${suffix} github.com/xtaci/kcptun/client
+            -o "build/client_${bin_suffix}" github.com/xtaci/kcptun/client
           go build -mod=vendor -ldflags "-X main.VERSION=${{ steps.version.outputs.version }} -s -w" \
-            -o dist/server_${suffix} github.com/xtaci/kcptun/server
+            -o "build/server_${bin_suffix}" github.com/xtaci/kcptun/server
 
-          cd dist
-          tar czf kcptun_${suffix}.tar.gz client_${suffix} server_${suffix}
+          cd build
+          tar czf "${archive_name}" "client_${bin_suffix}" "server_${bin_suffix}"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: kcptun-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.goarm && format('v{0}', matrix.goarm) || '' }}
-          path: dist/*.tar.gz
+          name: kcptun-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.goarm }}
+          path: build/*.tar.gz
 
   release:
     needs: build

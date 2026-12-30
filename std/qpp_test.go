@@ -59,3 +59,68 @@ func assertRoundTrip(t *testing.T, writer io.Writer, reader io.Reader, payload [
 		t.Fatalf("round trip error: %v", err)
 	}
 }
+
+type closeWriteRecorder struct {
+	io.ReadWriteCloser
+	closeWriteCalled bool
+}
+
+func (c *closeWriteRecorder) CloseWrite() error {
+	c.closeWriteCalled = true
+	return nil
+}
+
+func TestQPPPortDoesNotMutateInputAndSupportsCloseWrite(t *testing.T) {
+	pad := qpp.NewQPP([]byte("pad-seed"), 16)
+	seed := []byte("session-seed")
+
+	aliceConn, bobConn := net.Pipe()
+	rec := &closeWriteRecorder{ReadWriteCloser: aliceConn}
+	alice := NewQPPPort(rec, pad, seed)
+	bob := NewQPPPort(bobConn, pad, seed)
+	defer alice.Close()
+	defer bob.Close()
+
+	orig := []byte("immutable-caller-buffer")
+	input := append([]byte(nil), orig...)
+
+	done := make(chan error, 1)
+	go func() {
+		buf := make([]byte, len(orig))
+		_, err := io.ReadFull(bob, buf)
+		if err == nil && !bytes.Equal(buf, orig) {
+			err = fmt.Errorf("got %q want %q", buf, orig)
+		}
+		done <- err
+	}()
+
+	if _, err := alice.Write(input); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if !bytes.Equal(input, orig) {
+		t.Fatalf("Write mutated caller slice: got %q want %q", input, orig)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+
+	if err := alice.CloseWrite(); err != nil {
+		t.Fatalf("CloseWrite: %v", err)
+	}
+	if !rec.closeWriteCalled {
+		t.Fatalf("CloseWrite was not forwarded to underlying closeWriter")
+	}
+}
+
+func TestValidateQPPParams(t *testing.T) {
+	if _, err := ValidateQPPParams(0, "secret"); err == nil {
+		t.Fatalf("expected error for QPPCount=0")
+	}
+	warnings, err := ValidateQPPParams(16, "short")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(warnings) == 0 {
+		t.Fatalf("expected warnings for non-prime count and short key")
+	}
+}

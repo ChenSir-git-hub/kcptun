@@ -27,7 +27,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
-	"sync"
 
 	"github.com/pkg/errors"
 	kcp "github.com/xtaci/kcp-go/v5"
@@ -35,44 +34,38 @@ import (
 	"github.com/xtaci/tcpraw"
 )
 
-var (
-	multiPort           *std.MultiPort
-	multiPortParseError error
-	multiPortOnce       sync.Once
-)
-
 // dial establishes a connection to the configured remote endpoint.
-func dial(config *Config, block kcp.BlockCrypt) (*kcp.UDPSession, error) {
-	// Parse the multiPort definition only once.
-	multiPortOnce.Do(func() {
-		multiPort, multiPortParseError = std.ParseMultiPort(config.RemoteAddr)
-	})
-
-	// Abort when the multiPort definition is invalid.
-	if multiPortParseError != nil {
-		return nil, multiPortParseError
+func dial(config *Config, mp *std.MultiPort, block kcp.BlockCrypt) (*kcp.UDPSession, error) {
+	port := mp.MinPort
+	if mp.MaxPort > mp.MinPort {
+		// Pick a random destination port within the configured range.
+		var randport uint64
+		if err := binary.Read(rand.Reader, binary.LittleEndian, &randport); err != nil {
+			return nil, err
+		}
+		port = mp.MinPort + randport%(mp.MaxPort-mp.MinPort+1)
 	}
 
-	// Pick a random destination port within the configured range.
-	var randport uint64
-	err := binary.Read(rand.Reader, binary.LittleEndian, &randport)
-	if err != nil {
-		return nil, err
-	}
-
-	remoteAddr := fmt.Sprintf("%v:%v", multiPort.Host, uint64(multiPort.MinPort)+randport%uint64(multiPort.MaxPort-multiPort.MinPort+1))
+	remoteAddr := fmt.Sprintf("%v:%v", mp.Host, port)
 
 	// Use tcpraw to emulate a TCP transport when requested.
 	if config.TCP {
-		conn, err := tcpraw.Dial("tcp", remoteAddr)
+		// Resolve once so tcpraw.Dial and kcp.NewConn4 always target the same IP
+		// even when the hostname uses round-robin DNS.
+		tcpaddr, err := net.ResolveTCPAddr("tcp", remoteAddr)
+		if err != nil {
+			return nil, errors.WithStack(err)
+		}
+
+		conn, err := tcpraw.Dial("tcp", tcpaddr.String())
 		if err != nil {
 			return nil, errors.Wrap(err, "tcpraw.Dial()")
 		}
 
-		udpaddr, err := net.ResolveUDPAddr("udp", remoteAddr)
-		if err != nil {
-			conn.Close()
-			return nil, errors.WithStack(err)
+		udpaddr := &net.UDPAddr{
+			IP:   tcpaddr.IP,
+			Port: tcpaddr.Port,
+			Zone: tcpaddr.Zone,
 		}
 
 		var convid uint32

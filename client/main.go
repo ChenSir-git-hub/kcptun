@@ -31,6 +31,7 @@ import (
 	"net/http"
 	_ "net/http/pprof"
 	"os"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/pbkdf2"
@@ -51,6 +52,9 @@ const (
 	maxSmuxVer = 2
 	// scavengePeriod defines how frequently expired sessions are purged.
 	scavengePeriod = 5
+	// idleExpireGrace avoids closing a session in the brief window between
+	// slot selection and OpenStream right at the AutoExpire boundary.
+	idleExpireGrace = 5 * time.Second
 )
 
 // VERSION is populated via build flags when packaging official binaries.
@@ -162,12 +166,12 @@ func main() {
 		},
 		cli.IntFlag{
 			Name:  "zstdwindow",
-			Value: 32,
-			Usage: "zstd window size in MB",
+			Value: 4,
+			Usage: "zstd window size in MB (power of 2, 1-512)",
 		},
 		cli.IntFlag{
 			Name:  "zstdlevel",
-			Value: 4,
+			Value: 2,
 			Usage: "zstd compression level: 1=fastest, 2=default, 3=better, 4=best",
 		},
 		cli.IntFlag{
@@ -265,7 +269,7 @@ func main() {
 		},
 		cli.BoolFlag{
 			Name:  "pprof",
-			Usage: "start profiling server on :6060",
+			Usage: "start profiling server on 127.0.0.1:6060",
 		},
 	}
 	myApp.Action = func(c *cli.Context) error {
@@ -316,8 +320,8 @@ func main() {
 			checkError(err)
 		}
 
-		if config.Conn <= 0 {
-			log.Fatal("conn must be greater than 0")
+		if config.Conn <= 0 || config.Conn > 65535 {
+			log.Fatal("conn must be between 1 and 65535")
 		}
 
 		if config.RateLimit < 0 {
@@ -336,6 +340,51 @@ func main() {
 		// Apply mode presets using the shared configuration helper.
 		config.ApplyMode()
 
+		// Validate parameters up front so invalid configs fail fast at startup.
+		if config.SmuxVer < 1 || config.SmuxVer > maxSmuxVer {
+			log.Fatal("unsupported smux version:", config.SmuxVer)
+		}
+		smuxConfig, err := std.BuildSmuxConfig(
+			config.SmuxVer,
+			config.SmuxBuf,
+			config.StreamBuf,
+			config.FrameSize,
+			config.KeepAlive,
+		)
+		checkError(err)
+
+		remoteMP, err := std.ParseMultiPort(config.RemoteAddr)
+		checkError(err)
+
+		if !config.NoComp && config.Zstd {
+			checkError(std.ValidateZstdParams(config.ZstdWindow, config.ZstdLevel, config.ZstdConcurrency))
+		}
+
+		// Validate QPP parameters so we can warn about unsafe combinations early.
+		if config.QPP {
+			suggestions, err := std.ValidateQPPParams(config.QPPCount, config.Key)
+			if err != nil {
+				log.Fatal(err)
+			}
+			for _, msg := range suggestions {
+				color.Red(msg)
+			}
+		}
+
+		// Ensure scavenger TTL does not exceed the auto-expire window.
+		if config.AutoExpire != 0 && config.ScavengeTTL > config.AutoExpire {
+			color.Red("WARNING: scavengettl is bigger than autoexpire, connections may race hard to use bandwidth.")
+			color.Red("Try limiting scavengettl to a smaller value.")
+		}
+
+		// Derive the shared encryption key and resolve the effective cipher before logging.
+		log.Println("initiating key derivation")
+		keyBytes := []byte(config.Key)
+		pass := pbkdf2.Key(keyBytes, []byte(SALT), 4096, 32, sha1.New)
+		log.Println("key derivation done")
+		block, effectiveCrypt := std.SelectBlockCrypt(config.Crypt, pass)
+		config.Crypt = effectiveCrypt
+
 		log.Println("version:", VERSION)
 		var listener net.Listener
 		var isUnix bool
@@ -353,6 +402,7 @@ func main() {
 			listener, err = net.ListenTCP("tcp", addr)
 			checkError(err)
 		}
+		defer listener.Close()
 
 		log.Println("smux version:", config.SmuxVer)
 		log.Println("listening on:", listener.Addr())
@@ -388,97 +438,164 @@ func main() {
 		log.Println("tcp:", config.TCP)
 		log.Println("pprof:", config.Pprof)
 
-		// Validate QPP parameters so we can warn about unsafe combinations early.
-		if config.QPP {
-			suggestions, err := std.ValidateQPPParams(config.QPPCount, config.Key)
-			if err != nil {
-				log.Fatal(err)
-			}
-			for _, msg := range suggestions {
-				color.Red(msg)
-			}
-		}
-
-		// Ensure scavenger TTL does not exceed the auto-expire window.
-		if config.AutoExpire != 0 && config.ScavengeTTL > config.AutoExpire {
-			color.Red("WARNING: scavengettl is bigger than autoexpire, connections may race hard to use bandwidth.")
-			color.Red("Try limiting scavengettl to a smaller value.")
-		}
-
-		// Guard against negotiating unsupported smux protocol versions.
-		if config.SmuxVer > maxSmuxVer {
-			log.Fatal("unsupported smux version:", config.SmuxVer)
-		}
-
-		// Derive the shared encryption key and prepare the block cipher.
-		log.Println("initiating key derivation")
-		pass := pbkdf2.Key([]byte(config.Key), []byte(SALT), 4096, 32, sha1.New)
-		log.Println("key derivation done")
-		block, effectiveCrypt := std.SelectBlockCrypt(config.Crypt, pass)
-		config.Crypt = effectiveCrypt
-
 		// Continuously export SNMP counters when requested.
-		go std.SnmpLogger(config.SnmpLog, config.SnmpPeriod)
+		if config.SnmpLog != "" && config.SnmpPeriod > 0 {
+			go std.SnmpLogger(config.SnmpLog, config.SnmpPeriod)
+		}
 
-		// Optionally expose Go's net/http/pprof handlers on :6060.
+		// Optionally expose Go's net/http/pprof handlers on loopback only.
 		if config.Pprof {
 			go func() {
-				if err := http.ListenAndServe(":6060", nil); err != nil {
+				if err := http.ListenAndServe("127.0.0.1:6060", nil); err != nil {
 					log.Println("pprof server:", err)
 				}
 			}()
 		}
 
 		// Launch the session scavenger only when auto-expiration is enabled.
-		chScavenger := make(chan timedSession, 128)
+		var chScavenger chan timedSession
 		if config.AutoExpire > 0 {
+			chScavenger = make(chan timedSession, 128)
 			go scavenger(chScavenger, &config)
 		}
-
-		// Accept TCP/UNIX clients and multiplex them across the UDP tunnels.
-		numconn := uint16(config.Conn)
-		muxes := make([]timedSession, numconn)
-		// rr tracks which pre-established session should carry the next client so
-		// short-lived TCP dials do not hammer the same UDP tunnel.
-		rr := uint16(0)
 
 		// Instantiate a shared QPP pad if the feature is enabled.
 		var _Q_ *qpp.QuantumPermutationPad
 		if config.QPP {
-			_Q_ = qpp.NewQPP([]byte(config.Key), uint16(config.QPPCount))
+			_Q_ = qpp.NewQPP(keyBytes, uint16(config.QPPCount))
 		}
 
-		// Main accept loop: assign each inbound client to a rotating smux session and
-		// refresh sessions on demand so parallel TCP streams keep flowing smoothly.
+		pool := newSessionPool(&config, remoteMP, smuxConfig, block, chScavenger)
+		numconn := uint64(config.Conn)
+		rr := uint64(0)
+
+		// Main accept loop: hand off each accepted connection immediately so
+		// dialing/reconnecting a dead UDP tunnel never blocks accepting new clients.
 		for {
 			p1, err := listener.Accept()
 			if err != nil {
 				log.Fatalf("%+v", err)
 			}
-			idx := rr % numconn
-
-			// Refresh the selected session if it is missing, closed, or past its TTL.
-			if muxes[idx].session == nil || muxes[idx].session.IsClosed() ||
-				(config.AutoExpire > 0 && time.Now().After(muxes[idx].expiryDate)) {
-				muxes[idx].session = waitConn(&config, block)
-				muxes[idx].expiryDate = time.Now().Add(time.Duration(config.AutoExpire) * time.Second)
-				if config.AutoExpire > 0 { // only track TTL when auto-expiration is enabled
-					chScavenger <- muxes[idx]
-				}
-			}
-
-			// Serve the accepted client in its own goroutine to keep the accept loop responsive.
-			go handleClient(_Q_, []byte(config.Key), muxes[idx].session, p1, config.Quiet, config.CloseWait)
+			idx := int(rr % numconn)
 			rr++
+			go handleClient(_Q_, keyBytes, pool, idx, p1, config.Quiet, config.CloseWait)
 		}
 	}
 	myApp.Run(os.Args)
 }
 
+type sessionSlot struct {
+	mu         sync.Mutex
+	session    *smux.Session
+	expiryDate time.Time
+}
+
+type sessionPool struct {
+	slots       []sessionSlot
+	config      *Config
+	remoteMP    *std.MultiPort
+	smuxConfig  *smux.Config
+	block       kcp.BlockCrypt
+	chScavenger chan timedSession
+}
+
+func newSessionPool(config *Config, remoteMP *std.MultiPort, smuxConfig *smux.Config, block kcp.BlockCrypt, chScavenger chan timedSession) *sessionPool {
+	return &sessionPool{
+		slots:       make([]sessionSlot, config.Conn),
+		config:      config,
+		remoteMP:    remoteMP,
+		smuxConfig:  smuxConfig,
+		block:       block,
+		chScavenger: chScavenger,
+	}
+}
+
+func (p *sessionPool) isHealthyLocked(slot *sessionSlot, now time.Time) bool {
+	if slot.session == nil || slot.session.IsClosed() {
+		return false
+	}
+	if p.config.AutoExpire > 0 && now.After(slot.expiryDate) {
+		return false
+	}
+	return true
+}
+
+// getSession returns a healthy session for preferredIdx, falling back to any
+// already-healthy slot if preferredIdx is currently reconnecting, and dialing
+// on demand while coalescing concurrent callers per slot.
+func (p *sessionPool) getSession(preferredIdx int) (*smux.Session, int) {
+	now := time.Now()
+	slot := &p.slots[preferredIdx]
+
+	// Fast path: check preferred slot without blocking if another dial is in progress.
+	if slot.mu.TryLock() {
+		if p.isHealthyLocked(slot, now) {
+			sess := slot.session
+			slot.mu.Unlock()
+			return sess, preferredIdx
+		}
+		slot.mu.Unlock()
+	}
+
+	// If multiple tunnels are configured, prefer an already-healthy slot so a
+	// single broken/reconnecting tunnel doesn't stall new TCP clients.
+	if len(p.slots) > 1 {
+		for offset := 1; offset < len(p.slots); offset++ {
+			idx := (preferredIdx + offset) % len(p.slots)
+			alt := &p.slots[idx]
+			if alt.mu.TryLock() {
+				if p.isHealthyLocked(alt, now) {
+					sess := alt.session
+					alt.mu.Unlock()
+					return sess, idx
+				}
+				alt.mu.Unlock()
+			}
+		}
+	}
+
+	// Dial (or wait for an in-flight dial) on the preferred slot.
+	slot.mu.Lock()
+	defer slot.mu.Unlock()
+	now = time.Now()
+	if p.isHealthyLocked(slot, now) {
+		return slot.session, preferredIdx
+	}
+	return p.dialLocked(slot), preferredIdx
+}
+
+// replaceSession replaces badSession in slotIdx if it is still the active
+// session, returning a fresh healthy session for retry.
+func (p *sessionPool) replaceSession(slotIdx int, badSession *smux.Session) *smux.Session {
+	slot := &p.slots[slotIdx]
+	slot.mu.Lock()
+	defer slot.mu.Unlock()
+
+	if slot.session != badSession && p.isHealthyLocked(slot, time.Now()) {
+		return slot.session
+	}
+	return p.dialLocked(slot)
+}
+
+func (p *sessionPool) dialLocked(slot *sessionSlot) *smux.Session {
+	sess := waitConn(p.config, p.remoteMP, p.smuxConfig, p.block)
+	now := time.Now()
+	slot.session = sess
+	if p.config.AutoExpire > 0 {
+		expireAt := now.Add(time.Duration(p.config.AutoExpire) * time.Second)
+		slot.expiryDate = expireAt
+		p.chScavenger <- timedSession{
+			session:  sess,
+			expireAt: expireAt,
+		}
+	}
+	return sess
+}
+
 // createConn establishes a fresh KCP connection with all tunables applied and
 // then upgrades it into an smux session ready for multiplexing.
-func createConn(config *Config, block kcp.BlockCrypt) (*smux.Session, error) {
-	kcpconn, err := dial(config, block)
+func createConn(config *Config, remoteMP *std.MultiPort, smuxConfig *smux.Config, block kcp.BlockCrypt) (*smux.Session, error) {
+	kcpconn, err := dial(config, remoteMP, block)
 	if err != nil {
 		return nil, errors.Wrap(err, "dial()")
 	}
@@ -500,41 +617,33 @@ func createConn(config *Config, block kcp.BlockCrypt) (*smux.Session, error) {
 		log.Println("SetWriteBuffer:", err)
 	}
 	log.Println("smux version:", config.SmuxVer, "on connection:", kcpconn.LocalAddr(), "->", kcpconn.RemoteAddr())
-	smuxConfig, err := std.BuildSmuxConfig(
-		config.SmuxVer,
-		config.SmuxBuf,
-		config.StreamBuf,
-		config.FrameSize,
-		config.KeepAlive,
-	)
-	if err != nil {
-		kcpconn.Close()
-		return nil, errors.Wrap(err, "BuildSmuxConfig()")
+
+	var streamConn net.Conn = kcpconn
+	if !config.NoComp {
+		if config.Zstd {
+			zs, zerr := std.NewZstdStream(kcpconn, config.ZstdWindow<<20, config.ZstdLevel, config.ZstdConcurrency)
+			if zerr != nil {
+				kcpconn.Close()
+				return nil, errors.Wrap(zerr, "NewZstdStream()")
+			}
+			streamConn = zs
+		} else {
+			streamConn = std.NewCompStream(kcpconn)
+		}
 	}
 
-	var session *smux.Session
-	if config.NoComp {
-		session, err = smux.Client(kcpconn, smuxConfig)
-	} else if config.Zstd {
-		zs, zerr := std.NewZstdStream(kcpconn, config.ZstdWindow<<20, config.ZstdLevel, config.ZstdConcurrency)
-		if zerr != nil {
-			kcpconn.Close()
-			return nil, errors.Wrap(zerr, "NewZstdStream()")
-		}
-		session, err = smux.Client(zs, smuxConfig)
-	} else {
-		session, err = smux.Client(std.NewCompStream(kcpconn), smuxConfig)
-	}
+	session, err := smux.Client(streamConn, smuxConfig)
 	if err != nil {
+		streamConn.Close()
 		return nil, errors.Wrap(err, "createConn()")
 	}
 	return session, nil
 }
 
 // waitConn keeps dialing until a healthy smux session becomes available.
-func waitConn(config *Config, block kcp.BlockCrypt) *smux.Session {
+func waitConn(config *Config, remoteMP *std.MultiPort, smuxConfig *smux.Config, block kcp.BlockCrypt) *smux.Session {
 	for {
-		session, err := createConn(config, block)
+		session, err := createConn(config, remoteMP, smuxConfig, block)
 		if err == nil {
 			return session
 		}
@@ -545,25 +654,34 @@ func waitConn(config *Config, block kcp.BlockCrypt) *smux.Session {
 
 // handleClient tunnels a single accepted TCP/UNIX client through an smux
 // stream and optionally wraps the stream in QPP for additional obfuscation.
-func handleClient(_Q_ *qpp.QuantumPermutationPad, seed []byte, session *smux.Session, p1 net.Conn, quiet bool, closeWait int) {
-	logln := func(v ...any) {
-		if !quiet {
-			log.Println(v...)
-		}
-	}
-
+func handleClient(_Q_ *qpp.QuantumPermutationPad, seed []byte, pool *sessionPool, preferredIdx int, p1 net.Conn, quiet bool, closeWait int) {
 	// Transport layer: accept the inbound socket and clean it up on exit.
 	defer p1.Close()
+
+	session, slotIdx := pool.getSession(preferredIdx)
 	p2, err := session.OpenStream()
 	if err != nil {
-		logln(err)
-		return
+		// Retry once on a freshly established session if the selected session
+		// closed or exhausted stream IDs between health check and OpenStream.
+		session = pool.replaceSession(slotIdx, session)
+		p2, err = session.OpenStream()
+		if err != nil {
+			if !quiet {
+				log.Println(err)
+			}
+			return
+		}
 	}
 	defer p2.Close()
 
-	streamID := fmt.Sprintf("%v(%d)", p2.RemoteAddr(), p2.ID())
-	logln("stream opened", "in:", p1.RemoteAddr(), "out:", streamID)
-	defer logln("stream closed", "in:", p1.RemoteAddr(), "out:", streamID)
+	var streamID string
+	var remoteIn net.Addr
+	if !quiet {
+		streamID = fmt.Sprintf("%v(%d)", p2.RemoteAddr(), p2.ID())
+		remoteIn = p1.RemoteAddr()
+		log.Println("stream opened", "in:", remoteIn, "out:", streamID)
+		defer log.Println("stream closed", "in:", remoteIn, "out:", streamID)
+	}
 
 	var s1, s2 io.ReadWriteCloser = p1, p2
 	// Optionally wrap the smux side with QPP obfuscation.
@@ -576,11 +694,13 @@ func handleClient(_Q_ *qpp.QuantumPermutationPad, seed []byte, session *smux.Ses
 	err1, err2 := std.Pipe(s1, s2, closeWait)
 
 	// Report non-EOF errors so operators can diagnose failing streams.
-	if err1 != nil && !errors.Is(err1, io.EOF) {
-		logln("pipe:", err1, "in:", p1.RemoteAddr(), "out:", streamID)
-	}
-	if err2 != nil && !errors.Is(err2, io.EOF) {
-		logln("pipe:", err2, "in:", p1.RemoteAddr(), "out:", streamID)
+	if !quiet {
+		if err1 != nil && !errors.Is(err1, io.EOF) {
+			log.Println("pipe:", err1, "in:", remoteIn, "out:", streamID)
+		}
+		if err2 != nil && !errors.Is(err2, io.EOF) {
+			log.Println("pipe:", err2, "in:", remoteIn, "out:", streamID)
+		}
 	}
 }
 
@@ -592,40 +712,60 @@ func checkError(err error) {
 	}
 }
 
-// timedSession annotates a smux session with its expiration deadline.
+// timedSession annotates a smux session with its expiration deadlines.
 type timedSession struct {
 	session    *smux.Session
-	expiryDate time.Time
+	expireAt   time.Time
+	idleReapAt time.Time
+	killAt     time.Time
+}
+
+// scavengeSessions prunes closed, TTL-expired, and idle post-expiry sessions
+// from sessionList in place while zeroing trailing slice slots for GC.
+func scavengeSessions(sessionList []timedSession, now time.Time) []timedSession {
+	newList := sessionList[:0]
+	for k := range sessionList {
+		s := sessionList[k]
+		if s.session.IsClosed() {
+			log.Println("scavenger: session normally closed:", s.session.LocalAddr())
+		} else if now.After(s.killAt) {
+			s.session.Close()
+			log.Println("scavenger: session closed due to ttl:", s.session.LocalAddr())
+		} else if !s.idleReapAt.IsZero() && now.After(s.idleReapAt) && s.session.NumStreams() == 0 {
+			s.session.Close()
+			log.Println("scavenger: expired idle session closed:", s.session.LocalAddr())
+		} else {
+			newList = append(newList, s)
+		}
+	}
+	clear(sessionList[len(newList):])
+	return newList
 }
 
 // scavenger tracks expiring sessions received on ch and closes them after the
-// configured TTL elapses.
+// configured TTL elapses (or sooner once expired and idle).
 func scavenger(ch chan timedSession, config *Config) {
 	ticker := time.NewTicker(scavengePeriod * time.Second)
 	defer ticker.Stop()
 	// Pre-allocate with reasonable capacity to reduce slice growth overhead
 	sessionList := make([]timedSession, 0, 16)
+	ttl := time.Duration(config.ScavengeTTL) * time.Second
 	for {
 		select {
 		case item := <-ch:
-			sessionList = append(sessionList, timedSession{
-				item.session,
-				item.expiryDate.Add(time.Duration(config.ScavengeTTL) * time.Second)})
-		case <-ticker.C:
-			// Reuse slice capacity to avoid allocation
-			newList := sessionList[:0]
-			for k := range sessionList {
-				s := sessionList[k]
-				if s.session.IsClosed() {
-					log.Println("scavenger: session normally closed:", s.session.LocalAddr())
-				} else if time.Now().After(s.expiryDate) {
-					s.session.Close()
-					log.Println("scavenger: session closed due to ttl:", s.session.LocalAddr())
-				} else {
-					newList = append(newList, sessionList[k])
-				}
+			killAt := item.expireAt.Add(ttl)
+			idleReapAt := item.expireAt.Add(idleExpireGrace)
+			if idleReapAt.After(killAt) {
+				idleReapAt = killAt
 			}
-			sessionList = newList
+			sessionList = append(sessionList, timedSession{
+				session:    item.session,
+				expireAt:   item.expireAt,
+				idleReapAt: idleReapAt,
+				killAt:     killAt,
+			})
+		case <-ticker.C:
+			sessionList = scavengeSessions(sessionList, time.Now())
 		}
 	}
 }

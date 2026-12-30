@@ -26,12 +26,20 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"sync"
 
 	"github.com/xtaci/qpp"
 )
 
 // qppPower defines the permutation dimension used throughout the project.
 const qppPower = 8
+
+var qppWritePool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, bufSize)
+		return &buf
+	},
+}
 
 // ValidateQPPParams inspects the caller provided QPP settings and returns a
 // fatal error when the configuration is invalid. Non-fatal issues are reported
@@ -80,13 +88,35 @@ func NewQPPPort(underlying io.ReadWriteCloser, pad *qpp.QuantumPermutationPad, s
 
 func (r *QPPPort) Read(p []byte) (n int, err error) {
 	n, err = r.underlying.Read(p)
-	r.pad.DecryptWithPRNG(p[:n], r.rprng)
+	if n > 0 {
+		r.pad.DecryptWithPRNG(p[:n], r.rprng)
+	}
 	return
 }
 
 func (r *QPPPort) Write(p []byte) (n int, err error) {
-	r.pad.EncryptWithPRNG(p, r.wprng)
-	return r.underlying.Write(p)
+	if len(p) == 0 {
+		return 0, nil
+	}
+	bufPtr := qppWritePool.Get().(*[]byte)
+	buf := *bufPtr
+	if cap(buf) < len(p) {
+		buf = make([]byte, len(p))
+		*bufPtr = buf
+	}
+	buf = buf[:len(p)]
+	copy(buf, p)
+	r.pad.EncryptWithPRNG(buf, r.wprng)
+	n, err = r.underlying.Write(buf)
+	qppWritePool.Put(bufPtr)
+	return n, err
+}
+
+func (r *QPPPort) CloseWrite() error {
+	if cw, ok := r.underlying.(closeWriter); ok {
+		return cw.CloseWrite()
+	}
+	return r.underlying.Close()
 }
 
 func (r *QPPPort) Close() error {

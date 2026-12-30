@@ -52,3 +52,42 @@ func TestCompStreamRoundTrip(t *testing.T) {
 		t.Fatalf("reader error: %v", err)
 	}
 }
+
+func TestCompStreamWriteBuffers(t *testing.T) {
+	left, right := net.Pipe()
+	compWriter := NewCompStream(left)
+	compReader := NewCompStream(right)
+	t.Cleanup(func() {
+		compWriter.Close()
+		compReader.Close()
+	})
+
+	hdr := []byte{2, 2, 0, 12, 7, 0, 0, 0}
+	body := bytes.Repeat([]byte("snappy-write-buffers"), 32)
+	want := append(append([]byte(nil), hdr...), body...)
+
+	readErr := make(chan error, 1)
+	go func() {
+		buf := make([]byte, len(want))
+		if _, err := io.ReadFull(compReader, buf); err != nil {
+			readErr <- err
+			return
+		}
+		if !bytes.Equal(buf, want) {
+			readErr <- fmt.Errorf("payload mismatch")
+			return
+		}
+		readErr <- nil
+	}()
+
+	n, err := compWriter.WriteBuffers([][]byte{hdr, nil, body})
+	if err != nil {
+		t.Fatalf("WriteBuffers error: %v", err)
+	}
+	if n != len(want) {
+		t.Fatalf("WriteBuffers returned %d, want %d", n, len(want))
+	}
+	if err := <-readErr; err != nil {
+		t.Fatalf("reader error: %v", err)
+	}
+}

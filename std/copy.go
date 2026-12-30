@@ -24,12 +24,13 @@ package std
 
 import (
 	"io"
+	"net"
 	"sync"
 	"time"
 )
 
 const (
-	bufSize = 4096
+	bufSize = 32768
 )
 
 // bufPool is a pool of byte slices used for io.Copy operations.
@@ -41,22 +42,33 @@ var bufPool = sync.Pool{
 	},
 }
 
+// onlyReader and onlyWriter hide io.WriterTo / io.ReaderFrom methods when
+// delegating to io.CopyBuffer so the pooled buffer is actually used instead of
+// falling back to net.TCPConn's internal io.Copy heap allocation.
+type onlyReader struct{ io.Reader }
+type onlyWriter struct{ io.Writer }
+
 // Memory optimized io.Copy function specified for this library
 func Copy(dst io.Writer, src io.Reader) (written int64, err error) {
-	// If the reader has a WriteTo method, use it to do the copy.
-	// Avoids an allocation and a copy.
-	if wt, ok := src.(io.WriterTo); ok {
+	_, srcIsTCP := src.(*net.TCPConn)
+	_, dstIsTCP := dst.(*net.TCPConn)
+
+	// If the reader has a WriteTo method, use it unless it is a *net.TCPConn
+	// copying to a non-TCP writer (which cannot splice and would fall back to
+	// an unpooled 32KB io.Copy allocation).
+	if wt, ok := src.(io.WriterTo); ok && (!srcIsTCP || dstIsTCP) {
 		return wt.WriteTo(dst)
 	}
-	// Similarly, if the writer has a ReadFrom method, use it to do the copy.
-	if rt, ok := dst.(io.ReaderFrom); ok {
+	// Similarly, if the writer has a ReadFrom method, use it unless it is a
+	// *net.TCPConn reading from a non-TCP reader.
+	if rt, ok := dst.(io.ReaderFrom); ok && (!dstIsTCP || srcIsTCP) {
 		return rt.ReadFrom(src)
 	}
 
 	// fallback to standard io.CopyBuffer with pooled buffer
 	bufPtr := bufPool.Get().(*[]byte)
 	defer bufPool.Put(bufPtr)
-	return io.CopyBuffer(dst, src, *bufPtr)
+	return io.CopyBuffer(onlyWriter{dst}, onlyReader{src}, *bufPtr)
 }
 
 // closeWriter is an interface for connections that support half-close (CloseWrite).
@@ -65,25 +77,22 @@ type closeWriter interface {
 	CloseWrite() error
 }
 
-// Pipe create a general bidirectional pipe between two streams
+// Pipe creates a general bidirectional pipe between two streams.
 // It uses CloseWrite() for half-close to allow graceful shutdown:
-// when one direction finishes, it signals the peer that no more data will be sent,
-// while still allowing data to be received from the other direction.
+// when one direction finishes, it immediately signals the peer that no more
+// data will be sent while allowing the reverse direction up to closeWait
+// seconds (when > 0) to finish draining before forcing teardown.
 func Pipe(alice, bob io.ReadWriteCloser, closeWait int) (errA, errB error) {
-	var wg sync.WaitGroup
-	wg.Add(2)
+	doneA := make(chan struct{})
+	doneB := make(chan struct{})
 
-	streamCopy := func(dst io.ReadWriteCloser, src io.ReadWriteCloser, err *error) {
-		defer wg.Done()
+	streamCopy := func(dst io.ReadWriteCloser, src io.ReadWriteCloser, err *error, done chan struct{}) {
+		defer close(done)
 
 		// write error directly to the *pointer
 		_, *err = Copy(dst, src)
 
-		if closeWait > 0 {
-			time.Sleep(time.Duration(closeWait) * time.Second)
-		}
-
-		// half-close: signal the peer that we are done writing
+		// half-close: immediately signal the peer that we are done writing
 		// use CloseWrite if available, otherwise fall back to Close
 		if cw, ok := dst.(closeWriter); ok {
 			cw.CloseWrite()
@@ -95,11 +104,32 @@ func Pipe(alice, bob io.ReadWriteCloser, closeWait int) (errA, errB error) {
 	// start bidirectional stream copying
 	// alice -> bob: read from alice, write to bob
 	// bob -> alice: read from bob, write to alice
-	go streamCopy(bob, alice, &errA) // alice->bob direction
-	go streamCopy(alice, bob, &errB) // bob->alice direction
+	go streamCopy(bob, alice, &errA, doneA) // alice->bob direction
+	go streamCopy(alice, bob, &errB, doneB) // bob->alice direction
 
-	// wait for both direction to close
-	wg.Wait()
+	// wait for the first direction to finish
+	var second <-chan struct{}
+	select {
+	case <-doneA:
+		second = doneB
+	case <-doneB:
+		second = doneA
+	}
+
+	// wait for the remaining direction, bounded by closeWait when configured
+	if closeWait > 0 {
+		timer := time.NewTimer(time.Duration(closeWait) * time.Second)
+		select {
+		case <-second:
+			timer.Stop()
+		case <-timer.C:
+			alice.Close()
+			bob.Close()
+			<-second
+		}
+	} else {
+		<-second
+	}
 
 	// fully close both connections after both directions are done
 	alice.Close()

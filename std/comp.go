@@ -49,7 +49,27 @@ func (c *CompStream) Write(p []byte) (n int, err error) {
 	if err := c.w.Flush(); err != nil {
 		return 0, errors.WithStack(err)
 	}
-	return len(p), err
+	return len(p), nil
+}
+
+// WriteBuffers implements smux's scatter-gather writer interface to avoid
+// per-frame buffer copies in smux.Session.sendLoop.
+func (c *CompStream) WriteBuffers(v [][]byte) (n int, err error) {
+	for _, b := range v {
+		if len(b) == 0 {
+			continue
+		}
+		nw, err := c.w.Write(b)
+		if err != nil {
+			return 0, errors.WithStack(err)
+		}
+		n += nw
+	}
+
+	if err := c.w.Flush(); err != nil {
+		return 0, errors.WithStack(err)
+	}
+	return n, nil
 }
 
 func (c *CompStream) Close() error {

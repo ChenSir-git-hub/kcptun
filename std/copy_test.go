@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"testing"
+	"time"
 )
 
 type writerToStub struct {
@@ -150,5 +151,206 @@ func TestPipeBidirectional(t *testing.T) {
 
 	if err := <-done; err != nil {
 		t.Fatalf("pipe error: %v", err)
+	}
+}
+
+func newTCPPair(t *testing.T) (*net.TCPConn, *net.TCPConn) {
+	t.Helper()
+	ln, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("ListenTCP: %v", err)
+	}
+	defer ln.Close()
+
+	acceptCh := make(chan *net.TCPConn, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		c, err := ln.AcceptTCP()
+		if err != nil {
+			errCh <- err
+			return
+		}
+		acceptCh <- c
+	}()
+
+	c1, err := net.DialTCP("tcp", nil, ln.Addr().(*net.TCPAddr))
+	if err != nil {
+		t.Fatalf("DialTCP: %v", err)
+	}
+	select {
+	case c2 := <-acceptCh:
+		t.Cleanup(func() {
+			c1.Close()
+			c2.Close()
+		})
+		return c1, c2
+	case err := <-errCh:
+		c1.Close()
+		t.Fatalf("AcceptTCP: %v", err)
+		return nil, nil
+	}
+}
+
+func TestPipeCloseWaitImmediateHalfCloseAndFastReturn(t *testing.T) {
+	aliceClient, aliceServer := newTCPPair(t)
+	bobClient, bobServer := newTCPPair(t)
+
+	pipeDone := make(chan struct{})
+	go func() {
+		defer close(pipeDone)
+		Pipe(aliceServer, bobServer, 10)
+	}()
+
+	start := time.Now()
+	req := []byte("request-before-half-close")
+	if _, err := aliceClient.Write(req); err != nil {
+		t.Fatalf("alice write: %v", err)
+	}
+	// CloseWrite from alice should propagate to bob immediately, not after 10s.
+	if err := aliceClient.CloseWrite(); err != nil {
+		t.Fatalf("alice CloseWrite: %v", err)
+	}
+
+	gotReq, err := io.ReadAll(bobClient)
+	if err != nil {
+		t.Fatalf("bob ReadAll: %v", err)
+	}
+	if !bytes.Equal(gotReq, req) {
+		t.Fatalf("request mismatch: got %q want %q", gotReq, req)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("half-close EOF delayed by %v (expected immediate)", elapsed)
+	}
+
+	// Bob still replies after alice half-closed, then finishes cleanly.
+	resp := []byte("response-after-half-close")
+	if _, err := bobClient.Write(resp); err != nil {
+		t.Fatalf("bob write: %v", err)
+	}
+	if err := bobClient.CloseWrite(); err != nil {
+		t.Fatalf("bob CloseWrite: %v", err)
+	}
+
+	gotResp, err := io.ReadAll(aliceClient)
+	if err != nil {
+		t.Fatalf("alice ReadAll: %v", err)
+	}
+	if !bytes.Equal(gotResp, resp) {
+		t.Fatalf("response mismatch: got %q want %q", gotResp, resp)
+	}
+
+	// Pipe must return promptly once both sides finish instead of sleeping closeWait=10s.
+	select {
+	case <-pipeDone:
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("Pipe lingered for %v despite both sides closing", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Pipe did not return promptly after both directions closed")
+	}
+}
+
+func TestPipeCloseWaitForcesTeardownOnHalfOpenHang(t *testing.T) {
+	aliceClient, aliceServer := newTCPPair(t)
+	bobClient, bobServer := newTCPPair(t)
+	defer bobClient.Close()
+
+	pipeDone := make(chan struct{})
+	start := time.Now()
+	go func() {
+		defer close(pipeDone)
+		Pipe(aliceServer, bobServer, 1)
+	}()
+
+	// Alice closes immediately, while bob never writes or closes.
+	aliceClient.Close()
+
+	select {
+	case <-pipeDone:
+		if elapsed := time.Since(start); elapsed < 800*time.Millisecond || elapsed > 3*time.Second {
+			t.Fatalf("unexpected teardown duration: %v", elapsed)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("Pipe hung indefinitely on half-open connection")
+	}
+}
+
+type plainWriter struct {
+	n int64
+}
+
+func (w *plainWriter) Write(p []byte) (int, error) {
+	w.n += int64(len(p))
+	return len(p), nil
+}
+
+func TestCopyTCPToPlainWriterUsesBufPool(t *testing.T) {
+	payload := bytes.Repeat([]byte("a"), 64*1024)
+
+	// Warm up pool.
+	c1, c2 := newTCPPair(t)
+	go func() {
+		_, _ = c1.Write(payload)
+		c1.CloseWrite()
+	}()
+	dst := &plainWriter{}
+	n, err := Copy(dst, c2)
+	if err != nil || n != int64(len(payload)) {
+		t.Fatalf("Copy returned (%d, %v), want (%d, nil)", n, err, len(payload))
+	}
+
+	// Verify Copy from *net.TCPConn to non-TCP writer does not allocate a 32KB heap buffer.
+	c3, c4 := newTCPPair(t)
+	go func() {
+		_, _ = c3.Write(payload)
+		c3.CloseWrite()
+	}()
+	dst2 := &plainWriter{}
+	allocs := testing.AllocsPerRun(1, func() {
+		if _, err := Copy(dst2, c4); err != nil {
+			t.Fatalf("Copy: %v", err)
+		}
+	})
+	if allocs > 4 {
+		t.Fatalf("expected pooled Copy with <= 4 allocs, got %v (possible unpooled 32KB fallback)", allocs)
+	}
+}
+
+func BenchmarkCopyTCPToNonTCP(b *testing.B) {
+	payload := bytes.Repeat([]byte("x"), 64*1024)
+	ln, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer ln.Close()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		errCh := make(chan error, 1)
+		go func() {
+			s, err := ln.AcceptTCP()
+			if err != nil {
+				errCh <- err
+				return
+			}
+			defer s.Close()
+			_, err = s.Write(payload)
+			s.CloseWrite()
+			errCh <- err
+		}()
+		c, err := net.DialTCP("tcp", nil, ln.Addr().(*net.TCPAddr))
+		if err != nil {
+			b.Fatal(err)
+		}
+		dst := &plainWriter{}
+		if _, err := Copy(dst, c); err != nil {
+			c.Close()
+			b.Fatal(err)
+		}
+		c.Close()
+		if err := <-errCh; err != nil {
+			b.Fatal(err)
+		}
 	}
 }
