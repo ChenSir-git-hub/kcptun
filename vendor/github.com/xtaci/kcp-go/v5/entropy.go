@@ -34,7 +34,7 @@ import (
 	"golang.org/x/sys/cpu"
 )
 
-const reseedInterval = 1 << 24
+const reseedInterval = 1 << 24 // reseed after ~16M reads to limit key exposure
 
 var (
 	hasAESAsmAMD64 = cpu.X86.HasAES && cpu.X86.HasSSE41 && cpu.X86.HasSSSE3
@@ -112,7 +112,7 @@ func (r *rngAES) updateSeed() {
 	r.count = 0
 }
 
-// Read fills p with random data using AES encryption.
+// Read returns up to 16 pseudorandom bytes generated with AES.
 func (r *rngAES) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
