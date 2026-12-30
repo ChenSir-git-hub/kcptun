@@ -30,8 +30,7 @@ import (
 	"crypto/subtle"
 	"sync"
 
-	"github.com/tjfoc/gmsm/sm4"
-
+	"github.com/emmansun/gmsm/sm4"
 	"golang.org/x/crypto/blowfish"
 	"golang.org/x/crypto/cast5"
 	"golang.org/x/crypto/pbkdf2"
@@ -42,18 +41,19 @@ import (
 )
 
 var (
-	// a defined initial vector
+	// A fixed initialization vector.
 	// https://en.wikipedia.org/wiki/Block_cipher_mode_of_operation#Initialization_vector_.28IV.29
 	// https://en.wikipedia.org/wiki/Initialization_vector
-	// actually initial vector is not used in this package, we prepend a random nonce to each outgoing packets.
-	// though IV is fixed, the first 8 bytes of the encrypted data is always random.
+	// The CFB implementations use this fixed IV as their initial state. Each
+	// outgoing packet includes a random nonce, so its first 8 ciphertext bytes
+	// are randomized.
 	initialVector = []byte{167, 115, 79, 156, 18, 172, 27, 1, 164, 21, 242, 193, 252, 120, 230, 107}
 	saltxor       = `sH3CIVoF#rWLtJo6`
 )
 
 // BlockCrypt defines encryption/decryption methods for a given byte slice.
-// Notes on implementing: the data to be encrypted contains a builtin
-// nonce at the first 16 bytes
+// Notes on implementing: the data to be encrypted contains a built-in nonce
+// in its first 16 bytes.
 type BlockCrypt interface {
 	// Encrypt encrypts the whole block in src into dst.
 	// Dst and src may point at the same memory.
@@ -108,7 +108,7 @@ func NewAEADCrypt(aead cipher.AEAD) BlockCrypt {
 }
 
 // NewAESGCMCrypt creates an AEAD BlockCrypt instance using AES-GCM
-// key must be either 16, 24, or 32 bytes to select
+// The key must be 16, 24, or 32 bytes to select
 // AES-128, AES-192, or AES-256.
 func NewAESGCMCrypt(key []byte) (BlockCrypt, error) {
 	block, err := aes.NewCipher(key)
@@ -173,6 +173,9 @@ func NewSalsa20BlockCrypt(key []byte) (BlockCrypt, error) {
 
 //go:nosplit
 func (c *salsa20BlockCrypt) Encrypt(dst, src []byte) {
+	if len(src) < 8 {
+		return
+	}
 	salsa20.XORKeyStream(dst[8:], src[8:], src[:8], &c.key)
 	if &dst[0] != &src[0] {
 		copy(dst[:8], src[:8])
@@ -181,6 +184,9 @@ func (c *salsa20BlockCrypt) Encrypt(dst, src []byte) {
 
 //go:nosplit
 func (c *salsa20BlockCrypt) Decrypt(dst, src []byte) {
+	if len(src) < 8 {
+		return
+	}
 	salsa20.XORKeyStream(dst[8:], src[8:], src[:8], &c.key)
 	if &dst[0] != &src[0] {
 		copy(dst[:8], src[:8])
@@ -263,25 +269,38 @@ type simpleXORBlockCrypt struct {
 	xortbl []byte
 }
 
-// NewSimpleXORBlockCrypt simple xor with key expanding
+// NewSimpleXORBlockCrypt creates an XOR BlockCrypt using a PBKDF2-expanded key.
 func NewSimpleXORBlockCrypt(key []byte) (BlockCrypt, error) {
 	c := new(simpleXORBlockCrypt)
-	c.xortbl = pbkdf2.Key(key, []byte(saltxor), 32, mtuLimit, sha1.New)
+	c.xortbl = pbkdf2.Key(key, []byte(saltxor), 32, maxPacketSize, sha1.New)
 	return c, nil
 }
 
-func (c *simpleXORBlockCrypt) Encrypt(dst, src []byte) { subtle.XORBytes(dst, src, c.xortbl) }
-func (c *simpleXORBlockCrypt) Decrypt(dst, src []byte) { subtle.XORBytes(dst, src, c.xortbl) }
+func (c *simpleXORBlockCrypt) Encrypt(dst, src []byte) {
+	if len(src) == 0 {
+		return
+	}
+	subtle.XORBytes(dst, src, c.xortbl)
+}
+func (c *simpleXORBlockCrypt) Decrypt(dst, src []byte) {
+	if len(src) == 0 {
+		return
+	}
+	subtle.XORBytes(dst, src, c.xortbl)
+}
 
 type noneBlockCrypt struct{}
 
-// NewNoneBlockCrypt does nothing but copying
+// NewNoneBlockCrypt returns a BlockCrypt that copies data unchanged.
 func NewNoneBlockCrypt(key []byte) (BlockCrypt, error) {
 	return new(noneBlockCrypt), nil
 }
 
 //go:nosplit
 func (c *noneBlockCrypt) Encrypt(dst, src []byte) {
+	if len(src) == 0 {
+		return
+	}
 	if &dst[0] != &src[0] {
 		copy(dst, src)
 	}
@@ -289,12 +308,28 @@ func (c *noneBlockCrypt) Encrypt(dst, src []byte) {
 
 //go:nosplit
 func (c *noneBlockCrypt) Decrypt(dst, src []byte) {
+	if len(src) == 0 {
+		return
+	}
 	if &dst[0] != &src[0] {
 		copy(dst, src)
 	}
 }
 
-// packet encryption with local CFB mode
+// -----------------------------------------------------------------------
+// CFB-mode encryption/decryption
+// -----------------------------------------------------------------------
+//
+// For block ciphers (non-AEAD), packets are encrypted using a local variant
+// of CFB (Cipher Feedback) mode. The encrypt/decrypt functions below are
+// hand-optimized with 8x loop unrolling to reduce data dependencies
+// between consecutive block cipher calls.
+//
+// Two block sizes are supported:
+//   - 8-byte blocks  (e.g. Blowfish, CAST5, DES, TEA, XTEA)
+//   - 16-byte blocks (e.g. AES, Twofish, SM4)
+
+// encrypt dispatches to the appropriate block-size-specific CFB encryptor.
 func encrypt(block cipher.Block, dst, src, buf []byte) {
 	switch block.BlockSize() {
 	case 8:
@@ -306,14 +341,15 @@ func encrypt(block cipher.Block, dst, src, buf []byte) {
 	}
 }
 
-// optimized encryption for the ciphers which works in 8-bytes
+// encrypt8 performs CFB encryption for 8-byte block ciphers.
+// Uses 8x loop unrolling for throughput optimization.
 func encrypt8(block cipher.Block, dst, src, buf []byte) {
 	tbl := buf[:8]
 	block.Encrypt(tbl, initialVector)
-	n := len(src) >> 3 // len(src) / 8
+	n := len(src) >> 3 // number of full 8-byte blocks
 	base := 0
-	repeat := n >> 3 // n / 8
-	left := n & 7    // n % 8
+	repeat := n >> 3 // number of 8-block groups (64 bytes each)
+	left := n & 7    // remaining blocks after groups
 
 	for range repeat {
 		s := src[base:][0:64]
@@ -386,14 +422,15 @@ func encrypt8(block cipher.Block, dst, src, buf []byte) {
 	}
 }
 
-// optimized encryption for the ciphers which works in 16-bytes
+// encrypt16 performs CFB encryption for 16-byte block ciphers.
+// Uses 8x loop unrolling for throughput optimization.
 func encrypt16(block cipher.Block, dst, src, buf []byte) {
 	tbl := buf[:16]
 	block.Encrypt(tbl, initialVector)
-	n := len(src) >> 4 // len(src) / 16
+	n := len(src) >> 4 // number of full 16-byte blocks
 	base := 0
-	repeat := n >> 3 // n / 8
-	left := n & 7    // n % 8
+	repeat := n >> 3 // number of 8-block groups (128 bytes each)
+	left := n & 7    // remaining blocks after groups
 	for range repeat {
 		s := src[base:][0:128]
 		d := dst[base:][0:128]
@@ -465,7 +502,7 @@ func encrypt16(block cipher.Block, dst, src, buf []byte) {
 	}
 }
 
-// decryption
+// decrypt dispatches to the appropriate block-size-specific CFB decryptor.
 func decrypt(block cipher.Block, dst, src, buf []byte) {
 	switch block.BlockSize() {
 	case 8:
@@ -477,17 +514,19 @@ func decrypt(block cipher.Block, dst, src, buf []byte) {
 	}
 }
 
-// decrypt 8 bytes block
+// decrypt8 performs CFB decryption for 8-byte block ciphers.
+// Uses double-buffering (tbl/next) with 8x loop unrolling
+// to break the data dependency chain between consecutive blocks.
 func decrypt8(block cipher.Block, dst, src, buf []byte) {
 	tbl := buf[0:8]
 	next := buf[8:16]
 	block.Encrypt(tbl, initialVector)
-	n := len(src) >> 3 // len(src) / 8
+	n := len(src) >> 3 // number of full 8-byte blocks
 	base := 0
-	repeat := n >> 3 // n / 8
-	left := n & 7    // n % 8
+	repeat := n >> 3 // number of 8-block groups (64 bytes each)
+	left := n & 7    // remaining blocks after groups
 
-	// loop unrolling to relieve data dependency
+	// 8x loop unrolling: alternates tbl/next to relieve data dependency
 	for range repeat {
 		s := src[base:][0:64]
 		d := dst[base:][0:64]
@@ -566,16 +605,18 @@ func decrypt8(block cipher.Block, dst, src, buf []byte) {
 	}
 }
 
+// decrypt16 performs CFB decryption for 16-byte block ciphers.
+// Uses double-buffering (tbl/next) with 8x loop unrolling.
 func decrypt16(block cipher.Block, dst, src, buf []byte) {
 	tbl := buf[0:16]
 	next := buf[16:32]
 	block.Encrypt(tbl, initialVector)
-	n := len(src) >> 4 // len(src) / 16
+	n := len(src) >> 4 // number of full 16-byte blocks
 	base := 0
-	repeat := n >> 3 // n / 8
-	left := n & 7    // n % 8
+	repeat := n >> 3 // number of 8-block groups (128 bytes each)
+	left := n & 7    // remaining blocks after groups
 
-	// loop unrolling to relieve data dependency
+	// 8x loop unrolling: alternates tbl/next to relieve data dependency
 	for range repeat {
 		s := src[base:][0:128]
 		d := dst[base:][0:128]

@@ -51,8 +51,9 @@ type stream struct {
 	chWriterWakeup chan struct{}
 
 	// stream closing
-	die     chan struct{}
-	dieOnce sync.Once // Ensures die channel is closed only once
+	die         chan struct{}
+	dieOnce     sync.Once // Ensures die channel is closed only once
+	forcedClose uint32    // Set when Close or Session.Close aborts the stream.
 
 	// to handle FIN event(i.e. EOF from remote)
 	chFinEvent   chan struct{}
@@ -72,9 +73,10 @@ type stream struct {
 	incr       uint32 // bytes sent since last window update
 
 	// UPD command
-	peerConsumed uint32        // num of bytes the peer has consumed
-	peerWindow   uint32        // peer window, initialized to 256KB, updated by peer
-	chUpdate     chan struct{} // notify of remote data consuming and window update
+	peerConsumed          uint32        // num of bytes the peer has consumed
+	peerWindow            uint32        // peer window, initialized to 256KB, updated by peer
+	chUpdate              chan struct{} // notify of remote data consuming and window update
+	windowUpdateThreshold uint32        // cached threshold for window update (MaxStreamBuffer/2)
 }
 
 type bufferRing struct {
@@ -83,15 +85,24 @@ type bufferRing struct {
 	head  int
 	tail  int
 	size  int
+	mask  int // bitmask for fast modulo when capacity is power of 2
 }
+
+const defaultBufferRingCapacity = 8
 
 func newBufferRing(capacity int) bufferRing {
 	if capacity < 1 {
 		capacity = 1
 	}
+	// ensure capacity is power of 2 for fast modulo using bitmask
+	cap := 1
+	for cap < capacity {
+		cap <<= 1
+	}
 	return bufferRing{
-		bufs:  make([][]byte, capacity),
-		heads: make([]*[]byte, capacity),
+		bufs:  make([][]byte, cap),
+		heads: make([]*[]byte, cap),
+		mask:  cap - 1,
 	}
 }
 
@@ -107,7 +118,7 @@ func (r *bufferRing) grow() {
 	newBufs := make([][]byte, newCap)
 	newHeads := make([]*[]byte, newCap)
 	for i := 0; i < r.size; i++ {
-		idx := (r.head + i) % len(r.bufs)
+		idx := (r.head + i) & r.mask
 		newBufs[i] = r.bufs[idx]
 		newHeads[i] = r.heads[idx]
 	}
@@ -115,6 +126,7 @@ func (r *bufferRing) grow() {
 	r.heads = newHeads
 	r.head = 0
 	r.tail = r.size
+	r.mask = newCap - 1
 }
 
 func (r *bufferRing) push(buf []byte, head *[]byte) {
@@ -123,7 +135,7 @@ func (r *bufferRing) push(buf []byte, head *[]byte) {
 	}
 	r.bufs[r.tail] = buf
 	r.heads[r.tail] = head
-	r.tail = (r.tail + 1) % len(r.bufs)
+	r.tail = (r.tail + 1) & r.mask
 	r.size++
 }
 
@@ -135,12 +147,19 @@ func (r *bufferRing) pop() (buf []byte, head *[]byte, ok bool) {
 	head = r.heads[r.head]
 	r.bufs[r.head] = nil
 	r.heads[r.head] = nil
-	r.head = (r.head + 1) % len(r.bufs)
+	r.head = (r.head + 1) & r.mask
 	r.size--
 	if r.size == 0 {
 		r.tail = r.head
+		r.shrinkIfEmpty()
 	}
 	return buf, head, true
+}
+
+func (r *bufferRing) shrinkIfEmpty() {
+	if r.size == 0 && len(r.bufs) > defaultBufferRingCapacity {
+		*r = newBufferRing(defaultBufferRingCapacity)
+	}
 }
 
 // consumeFront copies data from the front buffer to b, recycles the buffer if fully consumed,
@@ -157,10 +176,11 @@ func (r *bufferRing) consumeFront(b []byte) (n int, recycled *[]byte) {
 		recycled = r.heads[r.head]
 		r.bufs[r.head] = nil
 		r.heads[r.head] = nil
-		r.head = (r.head + 1) % len(r.bufs)
+		r.head = (r.head + 1) & r.mask
 		r.size--
 		if r.size == 0 {
 			r.tail = r.head
+			r.shrinkIfEmpty()
 		}
 	}
 	return n, recycled
@@ -177,10 +197,11 @@ func newStream(id uint32, frameSize int, sess *Session) *stream {
 	s.sess = sess
 	s.die = make(chan struct{})
 	s.chFinEvent = make(chan struct{})
-	s.chWriteClosed = make(chan struct{}) // half-close support
-	s.peerWindow = initialPeerWindow      // set to initial window size
+	s.chWriteClosed = make(chan struct{})                             // half-close support
+	s.peerWindow = initialPeerWindow                                  // set to initial window size
+	s.windowUpdateThreshold = uint32(sess.config.MaxStreamBuffer / 2) // cache threshold
 	// pre-allocate ring buffer to reduce allocations during data transfer
-	s.bufferRing = newBufferRing(8)
+	s.bufferRing = newBufferRing(defaultBufferRingCapacity)
 
 	return s
 }
@@ -192,19 +213,30 @@ func (s *stream) ID() uint32 {
 
 // Read reads data from the stream into the provided buffer.
 func (s *stream) Read(b []byte) (n int, err error) {
-	for {
-		switch s.sess.config.Version {
-		case 2:
+	if s.sess.config.Version == 2 {
+		for {
 			n, err = s.tryReadV2(b)
-		default:
-			n, err = s.tryReadV1(b)
+			if err != ErrWouldBlock {
+				return n, err
+			}
+			if ew := s.waitRead(); ew != nil {
+				if ew == io.ErrClosedPipe && s.isNormalHalfClosed() {
+					continue
+				}
+				return 0, ew
+			}
 		}
+	}
 
+	for {
+		n, err = s.tryReadV1(b)
 		if err != ErrWouldBlock {
 			return n, err
 		}
-
 		if ew := s.waitRead(); ew != nil {
+			if ew == io.ErrClosedPipe && s.isNormalHalfClosed() {
+				continue
+			}
 			return 0, ew
 		}
 	}
@@ -228,6 +260,10 @@ func (s *stream) tryReadV1(b []byte) (n int, err error) {
 	// return tokens to session to allow more data to be received
 	if n > 0 {
 		s.sess.returnTokens(n)
+		// Both FINs may have arrived while this data was buffered. Retry
+		// cleanup after consuming it so the stream is removed as soon as the
+		// final buffered bytes have been delivered.
+		s.tryHalfCloseCleanup()
 		return n, nil
 	}
 
@@ -235,6 +271,9 @@ func (s *stream) tryReadV1(b []byte) (n int, err error) {
 	// only when there's no data left in buffer, we return EOF to reader.
 	select {
 	case <-s.die:
+		if s.isForcedClosed() {
+			return 0, io.ErrClosedPipe
+		}
 		return 0, io.EOF
 	default:
 		return 0, ErrWouldBlock
@@ -264,7 +303,7 @@ func (s *stream) tryReadV2(b []byte) (n int, err error) {
 
 	// send window update if the increased bytes exceed half of the buffer size
 	// or this is the initial read.
-	if s.incr >= uint32(s.sess.config.MaxStreamBuffer/2) || s.numRead == uint32(n) {
+	if s.incr >= s.windowUpdateThreshold || s.numRead == uint32(n) {
 		notifyConsumed = s.numRead
 		s.incr = 0 // reset incr counter
 	}
@@ -279,13 +318,21 @@ func (s *stream) tryReadV2(b []byte) (n int, err error) {
 
 		// send window update if necessary
 		if notifyConsumed > 0 {
-			return n, s.sendWindowUpdate(notifyConsumed)
+			err := s.sendWindowUpdate(notifyConsumed)
+			// A window update can fail after bytes have already been consumed;
+			// cleanup must not depend on the update succeeding.
+			s.tryHalfCloseCleanup()
+			return n, err
 		}
+		s.tryHalfCloseCleanup()
 		return n, nil
 	}
 
 	select {
 	case <-s.die:
+		if s.isForcedClosed() {
+			return 0, io.ErrClosedPipe
+		}
 		return 0, io.EOF
 	default:
 		return 0, ErrWouldBlock
@@ -331,9 +378,24 @@ func (s *stream) writeToV1(w io.Writer) (n int64, err error) {
 			}
 
 			if ew != nil {
+				s.tryHalfCloseCleanup()
 				return n, ew
 			}
+			if nw != len(buf) {
+				s.tryHalfCloseCleanup()
+				return n, io.ErrShortWrite
+			}
+			s.tryHalfCloseCleanup()
 		} else if ew := s.waitRead(); ew != nil {
+			if ew == io.EOF {
+				if s.isForcedClosed() {
+					return n, io.ErrClosedPipe
+				}
+				return n, nil
+			}
+			if ew == io.ErrClosedPipe && s.isNormalHalfClosed() {
+				continue
+			}
 			return n, ew
 		}
 	}
@@ -361,7 +423,7 @@ func (s *stream) writeToV2(w io.Writer) (n int64, err error) {
 		s.incr += bufLen
 
 		// send window update if the increased bytes exceed half of the buffer size
-		if s.incr >= uint32(s.sess.config.MaxStreamBuffer/2) || s.numRead == bufLen {
+		if s.incr >= s.windowUpdateThreshold || s.numRead == bufLen {
 			notifyConsumed = s.numRead
 			s.incr = 0
 		}
@@ -378,16 +440,38 @@ func (s *stream) writeToV2(w io.Writer) (n int64, err error) {
 			}
 
 			if ew != nil {
+				if notifyConsumed > 0 {
+					_ = s.sendWindowUpdate(notifyConsumed)
+				}
+				s.tryHalfCloseCleanup()
 				return n, ew
+			}
+			if nw != len(buf) {
+				if notifyConsumed > 0 {
+					_ = s.sendWindowUpdate(notifyConsumed)
+				}
+				s.tryHalfCloseCleanup()
+				return n, io.ErrShortWrite
 			}
 
 			// send window update
 			if notifyConsumed > 0 {
 				if err := s.sendWindowUpdate(notifyConsumed); err != nil {
+					s.tryHalfCloseCleanup()
 					return n, err
 				}
 			}
+			s.tryHalfCloseCleanup()
 		} else if ew := s.waitRead(); ew != nil {
+			if ew == io.EOF {
+				if s.isForcedClosed() {
+					return n, io.ErrClosedPipe
+				}
+				return n, nil
+			}
+			if ew == io.ErrClosedPipe && s.isNormalHalfClosed() {
+				continue
+			}
 			return n, ew
 		}
 	}
@@ -440,6 +524,15 @@ func (s *stream) waitRead() error {
 	case <-deadline:
 		return ErrTimeout
 	case <-s.die:
+		if s.isNormalHalfClosed() {
+			s.bufferLock.Lock()
+			drained := s.bufferRing.len() == 0
+			s.bufferLock.Unlock()
+			if drained {
+				return io.EOF
+			}
+			return nil
+		}
 		return io.ErrClosedPipe
 	}
 
@@ -562,7 +655,7 @@ func (s *stream) writeV2(b []byte) (n int, err error) {
 		// eg1: uint32(0) - uint32(math.MaxUint32) = 1
 		// eg2: int32(uint32(0) - uint32(1)) = -1
 		//
-		// basicially, you can take it as a MODULAR ARITHMETIC
+		// basically, you can take it as a MODULAR ARITHMETIC
 		inflight := int32(atomic.LoadUint32(&s.numWritten) - atomic.LoadUint32(&s.peerConsumed))
 		if inflight < 0 { // security check for malformed data
 			return 0, ErrConsumed
@@ -655,6 +748,8 @@ func (s *stream) CloseWrite() error {
 // Close implements net.Conn
 // Close fully closes the stream (both read and write sides).
 func (s *stream) Close() error {
+	atomic.StoreUint32(&s.forcedClose, 1)
+
 	var once bool
 	s.dieOnce.Do(func() {
 		close(s.die)
@@ -662,6 +757,10 @@ func (s *stream) Close() error {
 	})
 
 	if !once {
+		// The stream may have been marked dead by half-close cleanup while
+		// unread data kept it in the session map. A later explicit Close means
+		// the caller is discarding that data, so still reclaim the stream.
+		s.sess.streamClosed(s.id)
 		return io.ErrClosedPipe
 	}
 
@@ -719,7 +818,10 @@ func (s *stream) SetDeadline(t time.Time) error {
 }
 
 // session closes
-func (s *stream) sessionClose() { s.dieOnce.Do(func() { close(s.die) }) }
+func (s *stream) sessionClose() {
+	atomic.StoreUint32(&s.forcedClose, 1)
+	s.dieOnce.Do(func() { close(s.die) })
+}
 
 // LocalAddr satisfies net.Conn interface
 func (s *stream) LocalAddr() net.Addr {
@@ -814,7 +916,41 @@ func (s *stream) tryHalfCloseCleanup() {
 	s.dieOnce.Do(func() {
 		close(s.die)
 	})
-	s.sess.streamClosed(s.id)
+
+	// Closing die wakes readers so they can observe EOF, but must not discard
+	// bytes that recvLoop queued before the peer's FIN. Keep the stream in the
+	// session map until those bytes are consumed; streamClosed recycles any
+	// remainder, so it is safe to call only after the ring is empty.
+	s.bufferLock.Lock()
+	drained := s.bufferRing.len() == 0
+	s.bufferLock.Unlock()
+	if drained {
+		s.sess.streamClosed(s.id)
+	}
+}
+
+func (s *stream) isNormalHalfClosed() bool {
+	if s.isForcedClosed() {
+		return false
+	}
+
+	select {
+	case <-s.chFinEvent:
+	default:
+		return false
+	}
+
+	select {
+	case <-s.chWriteClosed:
+	default:
+		return false
+	}
+
+	return true
+}
+
+func (s *stream) isForcedClosed() bool {
+	return atomic.LoadUint32(&s.forcedClose) != 0
 }
 
 // stopTimer stops the supplied timer and drains its channel if needed.

@@ -223,6 +223,33 @@ var ErrMaxShardNum = errors.New("cannot create Encoder with more than 256 data+p
 // ErrNotSupported is returned when an operation is not supported.
 var ErrNotSupported = errors.New("operation not supported")
 
+// ErrInvShardCombo will be returned by New if the requested combination of
+// data and parity shards cannot be represented by the Leopard encoder.
+// Leopard rounds the parity shard count up to a power of two, m, and walks the
+// FFT skew table in steps of m for every m data shards. The combination is
+// usable only when roundUp(dataShards, m)+m fits the field, i.e. 256 for
+// GF(2^8) and 65536 for GF(2^16). Lowering the parity shard count to the
+// nearest power of two, or lowering the data shard count, resolves it.
+var ErrInvShardCombo = errors.New("data and parity shard combination not supported by leopard encoder")
+
+// leopardFits reports whether the FFT skew table covers the layout for the
+// given shard counts in a field with fieldOrder elements.
+func leopardFits(dataShards, parityShards, fieldOrder int) bool {
+	// Reject before ceilPow2: it returns 0 for non-positive input, and counts
+	// beyond the field would overflow the rounding below.
+	if dataShards <= 0 || parityShards <= 0 ||
+		dataShards > fieldOrder || parityShards > fieldOrder {
+		return false
+	}
+	m := ceilPow2(parityShards)
+	blocks := dataShards / m
+	if dataShards%m != 0 {
+		blocks++
+	}
+	// blocks*m <= dataShards+m-1 <= 2*fieldOrder, so this cannot overflow.
+	return blocks*m <= fieldOrder-m
+}
+
 // buildMatrix creates the matrix to use for encoding, given the
 // number of data shards and the number of total shards.
 //
@@ -427,8 +454,19 @@ func New(dataShards, parityShards int, opts ...Option) (Encoder, error) {
 	for _, opt := range opts {
 		opt(&o)
 	}
+	if o.workAlloc == nil {
+		o.workAlloc = &defaultWorkAllocator{}
+	}
 
+	// Validate before picking a backend: every check below, here and in the
+	// leopard constructors, compares against a total that must not have wrapped.
+	if dataShards <= 0 || parityShards < 0 {
+		return nil, ErrInvShardNum
+	}
 	totShards := dataShards + parityShards
+	if totShards < dataShards {
+		return nil, ErrMaxShardNum
+	}
 	switch {
 	case o.withLeopard == leopardGF16 && parityShards > 0 || totShards > 256:
 		return newFF16(dataShards, parityShards, o)
@@ -446,10 +484,6 @@ func New(dataShards, parityShards int, opts ...Option) (Encoder, error) {
 		o:            o,
 	}
 
-	if dataShards <= 0 || parityShards < 0 {
-		return nil, ErrInvShardNum
-	}
-
 	if parityShards == 0 {
 		return &r, nil
 	}
@@ -465,7 +499,7 @@ func New(dataShards, parityShards int, opts ...Option) (Encoder, error) {
 			r.m[i] = make([]byte, dataShards)
 			r.m[i][i] = 1
 		}
-		for k, row := range r.o.customMatrix {
+		for k, row := range r.o.customMatrix[:parityShards] {
 			if len(row) < dataShards {
 				return nil, errors.New("coding matrix must contain at least dataShards columns")
 			}
@@ -584,7 +618,11 @@ func New(dataShards, parityShards int, opts ...Option) (Encoder, error) {
 	}
 
 	if codeGen /* && r.o.useAVX2 */ {
-		sz := r.dataShards * r.parityShards * 2 * 32
+		paddedDS := r.dataShards
+		if codeGenPadInputs > 1 {
+			paddedDS = ((paddedDS + codeGenPadInputs - 1) / codeGenPadInputs) * codeGenPadInputs
+		}
+		sz := paddedDS * r.parityShards * 2 * 32
 		r.mPool.New = func() any {
 			return AllocAligned(1, sz)[0]
 		}
@@ -771,18 +809,26 @@ func (r *reedSolomon) Update(shards [][]byte, newDatashards [][]byte) error {
 		return err
 	}
 
-	for i := range newDatashards {
-		if newDatashards[i] != nil && shards[i] == nil {
+	shardSize := shardSize(shards)
+
+	// Every shard handed to the kernels must be exactly shardSize long,
+	// since neither the assembly nor the Go loops re-check the lengths.
+	for i, ns := range newDatashards {
+		if len(ns) == 0 {
+			continue
+		}
+		if len(ns) != shardSize {
+			return ErrShardSize
+		}
+		if len(shards[i]) != shardSize {
 			return ErrInvalidInput
 		}
 	}
 	for _, p := range shards[r.dataShards:] {
-		if p == nil {
+		if len(p) != shardSize {
 			return ErrInvalidInput
 		}
 	}
-
-	shardSize := shardSize(shards)
 
 	// Get the slice of output buffers.
 	output := shards[r.dataShards:]
@@ -804,7 +850,7 @@ func (r *reedSolomon) updateParityShards(matrixRows, oldinputs, newinputs, outpu
 
 	for c := 0; c < r.dataShards; c++ {
 		in := newinputs[c]
-		if in == nil {
+		if len(in) == 0 {
 			continue
 		}
 		oldin := oldinputs[c]
@@ -828,7 +874,7 @@ func (r *reedSolomon) updateParityShardsP(matrixRows, oldinputs, newinputs, outp
 		go func(start, stop int) {
 			for c := 0; c < r.dataShards; c++ {
 				in := newinputs[c]
-				if in == nil {
+				if len(in) == 0 {
 					continue
 				}
 				oldin := oldinputs[c]
@@ -1079,6 +1125,19 @@ func (r *reedSolomon) codeSomeShardsAVXP(matrixRows, inputs, outputs [][]byte, b
 	tmp := r.getTmpSlice()
 	defer r.putTmpSlice(tmp)
 
+	// The pool buffer is sized for dataShards x parityShards. Callers may supply
+	// more inputs than that, so hand out what is left and let genCodeGenMatrix
+	// allocate once the buffer is exhausted.
+	genMatrix := func(rows [][]byte, inputs, inIdx, outputs int) []byte {
+		m := genCodeGenMatrix(rows, inputs, inIdx, outputs, r.o.vectorLength, tmp)
+		if len(m) <= len(tmp) {
+			tmp = tmp[len(m):]
+		} else {
+			tmp = nil
+		}
+		return m
+	}
+
 	// Flips between input first to output first.
 	// We put the smallest data load in the inner loop.
 	if len(inputs) > len(outputs) {
@@ -1097,8 +1156,7 @@ func (r *reedSolomon) codeSomeShardsAVXP(matrixRows, inputs, outputs [][]byte, b
 					outPer = outPer[:codeGenMaxOutputs]
 				}
 				// Generate local matrix
-				m := genCodeGenMatrix(matrixRows[outIdx:], len(inPer), inIdx, len(outPer), r.o.vectorLength, tmp)
-				tmp = tmp[len(m):]
+				m := genMatrix(matrixRows[outIdx:], len(inPer), inIdx, len(outPer))
 				plan = append(plan, state{
 					input:  inPer,
 					output: outPer,
@@ -1128,8 +1186,7 @@ func (r *reedSolomon) codeSomeShardsAVXP(matrixRows, inputs, outputs [][]byte, b
 					inPer = inPer[:codeGenMaxInputs]
 				}
 				// Generate local matrix
-				m := genCodeGenMatrix(matrixRows[outIdx:], len(inPer), inIdx, len(outPer), r.o.vectorLength, tmp)
-				tmp = tmp[len(m):]
+				m := genMatrix(matrixRows[outIdx:], len(inPer), inIdx, len(outPer))
 				//fmt.Println("bytes:", len(inPer)*r.o.perRound, "out:", len(outPer)*r.o.perRound)
 				plan = append(plan, state{
 					input:  inPer,
@@ -1489,14 +1546,14 @@ func (r *reedSolomon) DecodeIdx(dst [][]byte, expectInput []bool, input [][]byte
 	}
 
 	// Check for unexpected inputs first
-	for inputIdx := 0; inputIdx < len(input); inputIdx++ {
+	for inputIdx := range input {
 		if input[inputIdx] != nil && !expectInput[inputIdx] {
 			return errors.Join(ErrInvalidInput, fmt.Errorf("unexpected input at index %d (not marked in expectInput)", inputIdx))
 		}
 	}
 
 	// Check that dst shards are not allocated for expected inputs
-	for i := 0; i < len(expectInput); i++ {
+	for i := range expectInput {
 		if expectInput[i] && dst[i] != nil {
 			return errors.Join(ErrInvalidInput, fmt.Errorf("dst[%d] should be nil (marked as input in expectInput)", i))
 		}
@@ -1524,12 +1581,14 @@ func (r *reedSolomon) DecodeIdx(dst [][]byte, expectInput []bool, input [][]byte
 		return err
 	}
 
-	// Verify shard sizes are consistent
+	// Verify shard sizes are consistent.
+	// Tracked separately from the size, so a zero-length input cannot pass as "unset".
 	shardSize := 0
+	sizeKnown := false
 	for i := range input {
 		if input[i] != nil {
-			if shardSize == 0 {
-				shardSize = len(input[i])
+			if !sizeKnown {
+				shardSize, sizeKnown = len(input[i]), true
 			} else if len(input[i]) != shardSize {
 				return errors.Join(ErrInvalidShardSize, fmt.Errorf("input[%d] size %d != expected size %d", i, len(input[i]), shardSize))
 			}
@@ -1548,7 +1607,7 @@ func (r *reedSolomon) DecodeIdx(dst [][]byte, expectInput []bool, input [][]byte
 	outputs := make([][]byte, 0, r.totalShards)
 	matrixRows := make([][]byte, 0, r.totalShards)
 
-	for dstIdx := 0; dstIdx < len(dst); dstIdx++ {
+	for dstIdx := range dst {
 		if dst[dstIdx] == nil {
 			continue
 		}
@@ -1684,7 +1743,9 @@ func (r *reedSolomon) reconstruct(shards [][]byte, dataOnly bool, required []boo
 				dataPresent++
 			}
 		} else if required != nil {
-			if required[i] {
+			// required may only cover the data shards, in which case any
+			// missing parity shard is by definition not required.
+			if i < len(required) && required[i] {
 				missingRequired++
 			}
 		}

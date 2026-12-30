@@ -153,12 +153,12 @@ func main() {
 		},
 		cli.IntFlag{
 			Name:  "zstdwindow",
-			Value: 32,
-			Usage: "zstd window size in MB",
+			Value: 4,
+			Usage: "zstd window size in MB (power of 2, 1-512)",
 		},
 		cli.IntFlag{
 			Name:  "zstdlevel",
-			Value: 4,
+			Value: 2,
 			Usage: "zstd compression level: 1=fastest, 2=default, 3=better, 4=best",
 		},
 		cli.IntFlag{
@@ -238,7 +238,7 @@ func main() {
 		},
 		cli.BoolFlag{
 			Name:  "pprof",
-			Usage: "start profiling server on :6060",
+			Usage: "start profiling server on 127.0.0.1:6060",
 		},
 		cli.StringFlag{
 			Name:  "log",
@@ -321,6 +321,54 @@ func main() {
 		// Apply mode presets using the shared configuration helper.
 		config.ApplyMode()
 
+		// Validate parameters upfront so invalid configs fail fast at startup.
+		if config.SmuxVer < 1 || config.SmuxVer > maxSmuxVer {
+			log.Fatal("unsupported smux version:", config.SmuxVer)
+		}
+		smuxConfig, err := std.BuildSmuxConfig(
+			config.SmuxVer,
+			config.SmuxBuf,
+			config.StreamBuf,
+			config.FrameSize,
+			config.KeepAlive,
+		)
+		checkError(err)
+
+		if !config.NoComp && config.Zstd {
+			checkError(std.ValidateZstdParams(config.ZstdWindow, config.ZstdLevel, config.ZstdConcurrency))
+		}
+
+		if config.QPP {
+			suggestions, err := std.ValidateQPPParams(config.QPPCount, config.Key)
+			if err != nil {
+				log.Fatal(err)
+			}
+			for _, msg := range suggestions {
+				color.Red(msg)
+			}
+		}
+
+		// Parse the listen address which may contain a port range.
+		mp, err := std.ParseMultiPort(config.Listen)
+		if err != nil {
+			log.Println(err)
+			return err
+		}
+
+		// Determine once whether the upstream target is TCP or a UNIX socket path.
+		targetType := TGT_TCP
+		if _, _, err := net.SplitHostPort(config.Target); err != nil {
+			targetType = TGT_UNIX
+		}
+
+		// Derive the shared session key and resolve effective cipher before logging.
+		log.Println("initiating key derivation")
+		keyBytes := []byte(config.Key)
+		pass := pbkdf2.Key(keyBytes, []byte(SALT), 4096, 32, sha1.New)
+		log.Println("key derivation done")
+		block, effectiveCrypt := std.SelectBlockCrypt(config.Crypt, pass)
+		config.Crypt = effectiveCrypt
+
 		log.Println("version:", VERSION)
 		log.Println("smux version:", config.SmuxVer)
 		log.Println("listening on:", config.Listen)
@@ -353,34 +401,15 @@ func main() {
 		log.Println("quiet:", config.Quiet)
 		log.Println("tcp:", config.TCP)
 
-		if config.QPP {
-			suggestions, err := std.ValidateQPPParams(config.QPPCount, config.Key)
-			if err != nil {
-				log.Fatal(err)
-			}
-			for _, msg := range suggestions {
-				color.Red(msg)
-			}
-		}
-		// Guard against negotiating unsupported smux protocol versions.
-		if config.SmuxVer > maxSmuxVer {
-			log.Fatal("unsupported smux version:", config.SmuxVer)
-		}
-
-		// Derive the shared session key from the pre-shared secret.
-		log.Println("initiating key derivation")
-		pass := pbkdf2.Key([]byte(config.Key), []byte(SALT), 4096, 32, sha1.New)
-		log.Println("key derivation done")
-		block, effectiveCrypt := std.SelectBlockCrypt(config.Crypt, pass)
-		config.Crypt = effectiveCrypt
-
 		// Start the SNMP logger if the feature is enabled.
-		go std.SnmpLogger(config.SnmpLog, config.SnmpPeriod)
+		if config.SnmpLog != "" && config.SnmpPeriod > 0 {
+			go std.SnmpLogger(config.SnmpLog, config.SnmpPeriod)
+		}
 
-		// Start the pprof server if the feature is enabled.
+		// Start the pprof server bound to loopback only if enabled.
 		if config.Pprof {
 			go func() {
-				if err := http.ListenAndServe(":6060", nil); err != nil {
+				if err := http.ListenAndServe("127.0.0.1:6060", nil); err != nil {
 					log.Println("pprof server:", err)
 				}
 			}()
@@ -389,18 +418,11 @@ func main() {
 		// Instantiate a shared QPP pad if the feature is enabled.
 		var _Q_ *qpp.QuantumPermutationPad
 		if config.QPP {
-			_Q_ = qpp.NewQPP([]byte(config.Key), uint16(config.QPPCount))
+			_Q_ = qpp.NewQPP(keyBytes, uint16(config.QPPCount))
 		}
 
 		// Spawn an accept loop per listener and track each goroutine via WaitGroup.
 		var wg sync.WaitGroup
-
-		// Parse the listen address which may contain a port range.
-		mp, err := std.ParseMultiPort(config.Listen)
-		if err != nil {
-			log.Println(err)
-			return err
-		}
 
 		// Create listeners for every port inside the configured range.
 		for port := mp.MinPort; port <= mp.MaxPort; port++ {
@@ -411,7 +433,10 @@ func main() {
 					lis, err := kcp.ServeConn(block, config.DataShard, config.ParityShard, conn)
 					checkError(err)
 					wg.Add(1)
-					go serveListener(lis, _Q_, &config, &wg)
+					go func(c net.PacketConn, l *kcp.Listener) {
+						defer c.Close()
+						serveListener(l, _Q_, keyBytes, &config, smuxConfig, targetType, &wg)
+					}(conn, lis)
 				} else {
 					log.Println(err)
 				}
@@ -422,7 +447,7 @@ func main() {
 			lis, err := kcp.ListenWithOptions(listenAddr, block, config.DataShard, config.ParityShard)
 			checkError(err)
 			wg.Add(1)
-			go serveListener(lis, _Q_, &config, &wg)
+			go serveListener(lis, _Q_, keyBytes, &config, smuxConfig, targetType, &wg)
 		}
 
 		wg.Wait()
@@ -433,8 +458,9 @@ func main() {
 
 // serveListener drains incoming KCP conversations from lis and dispatches each
 // one to handleMux while keeping wg accounting balanced.
-func serveListener(lis *kcp.Listener, _Q_ *qpp.QuantumPermutationPad, config *Config, wg *sync.WaitGroup) {
+func serveListener(lis *kcp.Listener, _Q_ *qpp.QuantumPermutationPad, keyBytes []byte, config *Config, smuxConfig *smux.Config, targetType int, wg *sync.WaitGroup) {
 	defer wg.Done()
+	defer lis.Close()
 	if err := lis.SetDSCP(config.DSCP); err != nil {
 		log.Println("SetDSCP:", err)
 	}
@@ -450,8 +476,12 @@ func serveListener(lis *kcp.Listener, _Q_ *qpp.QuantumPermutationPad, config *Co
 	for {
 		conn, err := lis.AcceptKCP()
 		if err != nil {
-			log.Printf("%+v", err)
-			continue
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				continue
+			}
+			log.Printf("AcceptKCP exited: %+v", err)
+			return
 		}
 		log.Println("remote address:", conn.RemoteAddr())
 		conn.SetStreamMode(true)
@@ -462,49 +492,35 @@ func serveListener(lis *kcp.Listener, _Q_ *qpp.QuantumPermutationPad, config *Co
 		conn.SetACKNoDelay(config.AckNodelay)
 		conn.SetRateLimit(uint32(config.RateLimit))
 
-		if config.NoComp {
-			go handleMux(_Q_, conn, config)
-		} else if config.Zstd {
-			zs, zerr := std.NewZstdStream(conn, config.ZstdWindow<<20, config.ZstdLevel, config.ZstdConcurrency)
-			if zerr != nil {
-				log.Println("NewZstdStream:", zerr)
-				conn.Close()
-				continue
-			}
-			go handleMux(_Q_, zs, config)
-		} else {
-			go handleMux(_Q_, std.NewCompStream(conn), config)
-		}
+		go handleMux(_Q_, keyBytes, conn, config, smuxConfig, targetType)
 	}
 }
 
-// handleMux drives a single KCP session: it accepts smux streams and forwards
-// each stream to the configured TCP or UNIX target.
-func handleMux(_Q_ *qpp.QuantumPermutationPad, conn net.Conn, config *Config) {
-	// Determine whether the upstream target is TCP or a UNIX socket path.
-	targetType := TGT_TCP
-	if _, _, err := net.SplitHostPort(config.Target); err != nil {
-		targetType = TGT_UNIX
+// handleMux drives a single KCP session: it wraps optional compression, accepts
+// smux streams, and forwards each stream to the configured TCP or UNIX target.
+func handleMux(_Q_ *qpp.QuantumPermutationPad, keyBytes []byte, kcpconn *kcp.UDPSession, config *Config, smuxConfig *smux.Config, targetType int) {
+	var conn net.Conn = kcpconn
+	if !config.NoComp {
+		if config.Zstd {
+			zs, zerr := std.NewZstdStream(kcpconn, config.ZstdWindow<<20, config.ZstdLevel, config.ZstdConcurrency)
+			if zerr != nil {
+				log.Println("NewZstdStream:", zerr)
+				kcpconn.Close()
+				return
+			}
+			conn = zs
+		} else {
+			conn = std.NewCompStream(kcpconn)
+		}
 	}
-	log.Println("smux version:", config.SmuxVer, "on connection:", conn.LocalAddr(), "->", conn.RemoteAddr())
 
-	smuxConfig, err := std.BuildSmuxConfig(
-		config.SmuxVer,
-		config.SmuxBuf,
-		config.StreamBuf,
-		config.FrameSize,
-		config.KeepAlive,
-	)
-	if err != nil {
-		log.Println(err)
-		conn.Close()
-		return
-	}
+	log.Println("smux version:", config.SmuxVer, "on connection:", conn.LocalAddr(), "->", conn.RemoteAddr())
 
 	// Create the smux server session.
 	mux, err := smux.Server(conn, smuxConfig)
 	if err != nil {
 		log.Println(err)
+		conn.Close()
 		return
 	}
 	defer mux.Close()
@@ -535,7 +551,7 @@ func handleMux(_Q_ *qpp.QuantumPermutationPad, conn net.Conn, config *Config) {
 				p1.Close()
 				return
 			}
-			handleClient(_Q_, []byte(config.Key), p1, p2, config.Quiet, config.CloseWait)
+			handleClient(_Q_, keyBytes, p1, p2, config.Quiet, config.CloseWait)
 		}(stream)
 	}
 }
@@ -543,18 +559,17 @@ func handleMux(_Q_ *qpp.QuantumPermutationPad, conn net.Conn, config *Config) {
 // handleClient relays traffic between an smux stream and the upstream target
 // while optionally wrapping the smux side with QPP for obfuscation.
 func handleClient(_Q_ *qpp.QuantumPermutationPad, seed []byte, p1 *smux.Stream, p2 net.Conn, quiet bool, closeWait int) {
-	logln := func(v ...any) {
-		if !quiet {
-			log.Println(v...)
-		}
-	}
-
 	defer p1.Close()
 	defer p2.Close()
 
-	streamID := fmt.Sprintf("%v(%d)", p1.RemoteAddr(), p1.ID())
-	logln("stream opened", "in:", streamID, "out:", p2.RemoteAddr())
-	defer logln("stream closed", "in:", streamID, "out:", p2.RemoteAddr())
+	var streamID string
+	var remoteOut net.Addr
+	if !quiet {
+		streamID = fmt.Sprintf("%v(%d)", p1.RemoteAddr(), p1.ID())
+		remoteOut = p2.RemoteAddr()
+		log.Println("stream opened", "in:", streamID, "out:", remoteOut)
+		defer log.Println("stream closed", "in:", streamID, "out:", remoteOut)
+	}
 
 	var s1, s2 io.ReadWriteCloser = p1, p2
 	// Optionally wrap the smux side with QPP obfuscation.
@@ -567,11 +582,13 @@ func handleClient(_Q_ *qpp.QuantumPermutationPad, seed []byte, p1 *smux.Stream, 
 	err1, err2 := std.Pipe(s1, s2, closeWait)
 
 	// Report non-EOF errors so operators can diagnose failing streams.
-	if err1 != nil && !errors.Is(err1, io.EOF) {
-		logln("pipe:", err1, "in:", streamID, "out:", p2.RemoteAddr())
-	}
-	if err2 != nil && !errors.Is(err2, io.EOF) {
-		logln("pipe:", err2, "in:", streamID, "out:", p2.RemoteAddr())
+	if !quiet {
+		if err1 != nil && !errors.Is(err1, io.EOF) {
+			log.Println("pipe:", err1, "in:", streamID, "out:", remoteOut)
+		}
+		if err2 != nil && !errors.Is(err2, io.EOF) {
+			log.Println("pipe:", err2, "in:", streamID, "out:", remoteOut)
+		}
 	}
 }
 

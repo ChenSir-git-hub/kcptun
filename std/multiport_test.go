@@ -35,6 +35,10 @@ func TestParseMultiPortValid(t *testing.T) {
 		{name: "SinglePort", addr: "example.com:2000", host: "example.com", min: 2000, max: 2000},
 		{name: "Range", addr: "example.com:2000-2005", host: "example.com", min: 2000, max: 2005},
 		{name: "IPv4Range", addr: "0.0.0.0:1-65535", host: "0.0.0.0", min: 1, max: 65535},
+		{name: "WildcardSingle", addr: ":29900", host: "", min: 29900, max: 29900},
+		{name: "WildcardRange", addr: ":29900-29910", host: "", min: 29900, max: 29910},
+		{name: "IPv6Single", addr: "[::1]:29900", host: "[::1]", min: 29900, max: 29900},
+		{name: "IPv6Range", addr: "[::]:29900-29905", host: "[::]", min: 29900, max: 29905},
 	}
 
 	for _, tt := range tests {
@@ -61,10 +65,18 @@ func TestParseMultiPortInvalid(t *testing.T) {
 		addr string
 	}{
 		{name: "MissingPort", addr: "example.com"},
+		{name: "EmptyPort", addr: "example.com:"},
 		{name: "ZeroPort", addr: "example.com:0"},
 		{name: "PortTooLarge", addr: "example.com:70000"},
+		{name: "SixDigitPort", addr: "example.com:123456"},
+		{name: "TrailingGarbage", addr: "example.com:29900abc"},
+		{name: "TrailingHyphen", addr: "example.com:29900-"},
+		{name: "ExtraHyphen", addr: "example.com:2000-2005-2010"},
+		{name: "SignedPort", addr: "example.com:+2000"},
 		{name: "MaxLessThanMin", addr: "example.com:3000-2000"},
 		{name: "HighRange", addr: "example.com:65534-70000"},
+		{name: "IPv6MissingPort", addr: "[2001:db8::1]"},
+		{name: "UnbracketedIPv6", addr: "::1"},
 	}
 
 	for _, tt := range tests {

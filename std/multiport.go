@@ -23,14 +23,11 @@
 package std
 
 import (
-	"regexp"
 	"strconv"
+	"strings"
 
 	"github.com/pkg/errors"
 )
-
-// remoteAddrMatcher is pre-compiled to avoid regex compilation overhead on each call.
-var remoteAddrMatcher = regexp.MustCompile(`(.*)\:([0-9]{1,5})-?([0-9]{1,5})?`)
 
 type MultiPort struct {
 	Host    string
@@ -38,37 +35,62 @@ type MultiPort struct {
 	MaxPort uint64
 }
 
-// ParseMultiPort parses a multiport listener or dialer address.
+// ParseMultiPort parses a multiport listener or dialer address in the form
+// "host:port" or "host:minport-maxport" (including bracketed IPv6 hosts and
+// empty host ":port").
 func ParseMultiPort(addr string) (*MultiPort, error) {
-	matches := remoteAddrMatcher.FindStringSubmatch(addr)
-
-	if len(matches) >= 4 {
-		var minPort, maxPort int
-		minPort, err := strconv.Atoi(matches[2])
-		if err != nil {
-			return nil, err
-		}
-		maxPort = minPort
-
-		// multiport assignment
-		if matches[3] != "" {
-			maxPort, err = strconv.Atoi(matches[3])
-			if err != nil {
-				return nil, err
-			}
-		}
-
-		if (minPort > maxPort) || minPort > 65535 || maxPort > 65535 || minPort == 0 || maxPort == 0 {
-			return nil, errors.Errorf("invalid port range specified: minport:%v -> maxport %v", minPort, maxPort)
-		}
-
-		return &MultiPort{
-			Host:    matches[1],
-			MinPort: uint64(minPort),
-			MaxPort: uint64(maxPort),
-		}, nil
+	colonIdx := strings.LastIndexByte(addr, ':')
+	if colonIdx < 0 {
+		return nil, errors.Errorf("malformed address:%v", addr)
+	}
+	// Reject bracketed IPv6 literals without a port, e.g. "[2001:db8::1]".
+	if bracketIdx := strings.LastIndexByte(addr, ']'); bracketIdx > colonIdx {
+		return nil, errors.Errorf("malformed address:%v", addr)
 	}
 
-	return nil, errors.Errorf("malformed address:%v", addr)
+	host := addr[:colonIdx]
+	// Reject unbracketed IPv6 literals like "::1" where colons belong to the IP.
+	if strings.Contains(host, ":") && (!strings.HasPrefix(host, "[") || !strings.HasSuffix(host, "]")) {
+		return nil, errors.Errorf("malformed address:%v", addr)
+	}
 
+	portPart := addr[colonIdx+1:]
+	if portPart == "" {
+		return nil, errors.Errorf("malformed address:%v", addr)
+	}
+
+	minStr, maxStr, hasRange := strings.Cut(portPart, "-")
+	minPort, err := parseStrictPort(minStr)
+	if err != nil {
+		return nil, errors.Errorf("invalid port range specified:%v", addr)
+	}
+	maxPort := minPort
+	if hasRange {
+		maxPort, err = parseStrictPort(maxStr)
+		if err != nil {
+			return nil, errors.Errorf("invalid port range specified:%v", addr)
+		}
+	}
+
+	if (minPort > maxPort) || minPort > 65535 || maxPort > 65535 || minPort == 0 || maxPort == 0 {
+		return nil, errors.Errorf("invalid port range specified: minport:%v -> maxport %v", minPort, maxPort)
+	}
+
+	return &MultiPort{
+		Host:    host,
+		MinPort: uint64(minPort),
+		MaxPort: uint64(maxPort),
+	}, nil
+}
+
+func parseStrictPort(s string) (int, error) {
+	if len(s) == 0 || len(s) > 5 {
+		return 0, errors.New("invalid port")
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, errors.New("invalid port")
+		}
+	}
+	return strconv.Atoi(s)
 }
