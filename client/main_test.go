@@ -1,7 +1,10 @@
 package main
 
 import (
+	"errors"
 	"net"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -91,5 +94,142 @@ func TestScavengeSessionsReapsIdleAndClearsTailRefs(t *testing.T) {
 	}
 	if full[0].session != nil {
 		t.Fatalf("expected slot 0 in backing array to be cleared to nil")
+	}
+}
+
+func TestReplaceSessionClosesImmediatelyOnFatalError(t *testing.T) {
+	oldSess, _ := newTestSmuxPair(t)
+	newSess, _ := newTestSmuxPair(t)
+
+	var dials atomic.Int32
+	chScavenger := make(chan timedSession, 4)
+	pool := newSessionPool(&Config{Conn: 1, AutoExpire: 0, ScavengeTTL: 600}, nil, nil, nil, chScavenger)
+	pool.slots[0].session = oldSess
+	pool.dialFn = func() *smux.Session {
+		dials.Add(1)
+		return newSess
+	}
+
+	var wg sync.WaitGroup
+	results := make([]*smux.Session, 2)
+	for i := range results {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			results[idx] = pool.replaceSession(0, oldSess, errors.New("broken pipe"))
+		}(i)
+	}
+	wg.Wait()
+
+	if dials.Load() != 1 {
+		t.Fatalf("expected coalesced single dial, got %d", dials.Load())
+	}
+	for i, got := range results {
+		if got != newSess {
+			t.Fatalf("caller %d got unexpected session", i)
+		}
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for !oldSess.IsClosed() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !oldSess.IsClosed() {
+		t.Fatalf("expected old session to be closed immediately on fatal OpenStream error")
+	}
+	if len(chScavenger) != 0 {
+		t.Fatalf("did not expect fatally failed session to be queued in scavenger")
+	}
+}
+
+func TestReplaceSessionDrainsGracefullyOnGoAwayAndTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "ErrGoAway", err: smux.ErrGoAway},
+		{name: "ErrTimeout", err: smux.ErrTimeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldSess, oldServer := newTestSmuxPair(t)
+			newSess, _ := newTestSmuxPair(t)
+
+			go func() {
+				st, err := oldServer.AcceptStream()
+				if err == nil {
+					defer st.Close()
+					buf := make([]byte, 1)
+					_, _ = st.Read(buf)
+				}
+			}()
+			activeStream, err := oldSess.OpenStream()
+			if err != nil {
+				t.Fatalf("OpenStream: %v", err)
+			}
+			defer activeStream.Close()
+
+			chScavenger := make(chan timedSession, 4)
+			pool := newSessionPool(&Config{Conn: 1, AutoExpire: 0, ScavengeTTL: 0}, nil, nil, nil, chScavenger)
+			pool.slots[0].session = oldSess
+			pool.dialFn = func() *smux.Session { return newSess }
+
+			got := pool.replaceSession(0, oldSess, tc.err)
+			if got != newSess {
+				t.Fatalf("expected replacement session")
+			}
+
+			var item timedSession
+			select {
+			case item = <-chScavenger:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("expected retired session to be queued in scavenger")
+			}
+
+			if oldSess.IsClosed() {
+				t.Fatalf("expected session with active stream to stay open on %v", tc.err)
+			}
+			if item.session != oldSess || !item.killAt.IsZero() {
+				t.Fatalf("unexpected scavenger item: sessionMatch=%v killAt=%v", item.session == oldSess, item.killAt)
+			}
+
+			// With active stream still open and zero killAt, scavenger keeps it alive.
+			list := upsertTimedSession(nil, item)
+			list = scavengeSessions(list, item.idleReapAt.Add(time.Minute))
+			if oldSess.IsClosed() || len(list) != 1 {
+				t.Fatalf("expected active session to remain open until idle")
+			}
+
+			// Once the active stream closes, scavenger reaps the retired session.
+			activeStream.Close()
+			list = scavengeSessions(list, item.idleReapAt.Add(time.Minute))
+			if !oldSess.IsClosed() || len(list) != 0 {
+				t.Fatalf("expected idle retired session to be closed and pruned")
+			}
+		})
+	}
+}
+
+func TestUpsertTimedSessionDeduplicatesAndTightensDeadlines(t *testing.T) {
+	sess, _ := newTestSmuxPair(t)
+	now := time.Now()
+
+	list := upsertTimedSession(nil, timedSession{
+		session:    sess,
+		expireAt:   now.Add(time.Hour),
+		idleReapAt: now.Add(time.Hour + 5*time.Second),
+		killAt:     now.Add(time.Hour + 10*time.Minute),
+	})
+	early := timedSession{
+		session:    sess,
+		expireAt:   now,
+		idleReapAt: now.Add(5 * time.Second),
+		killAt:     now.Add(10 * time.Minute),
+	}
+	list = upsertTimedSession(list, early)
+	if len(list) != 1 {
+		t.Fatalf("expected deduplicated slice of len 1, got %d", len(list))
+	}
+	if !list[0].idleReapAt.Equal(early.idleReapAt) || !list[0].killAt.Equal(early.killAt) {
+		t.Fatalf("expected deadlines to tighten to earlier retirement values")
 	}
 }

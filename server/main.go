@@ -433,7 +433,10 @@ func main() {
 					lis, err := kcp.ServeConn(block, config.DataShard, config.ParityShard, conn)
 					checkError(err)
 					wg.Add(1)
-					go serveListener(lis, _Q_, keyBytes, &config, smuxConfig, targetType, &wg)
+					go func(c net.PacketConn, l *kcp.Listener) {
+						defer c.Close()
+						serveListener(l, _Q_, keyBytes, &config, smuxConfig, targetType, &wg)
+					}(conn, lis)
 				} else {
 					log.Println(err)
 				}
@@ -457,6 +460,7 @@ func main() {
 // one to handleMux while keeping wg accounting balanced.
 func serveListener(lis *kcp.Listener, _Q_ *qpp.QuantumPermutationPad, keyBytes []byte, config *Config, smuxConfig *smux.Config, targetType int, wg *sync.WaitGroup) {
 	defer wg.Done()
+	defer lis.Close()
 	if err := lis.SetDSCP(config.DSCP); err != nil {
 		log.Println("SetDSCP:", err)
 	}

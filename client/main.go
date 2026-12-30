@@ -452,12 +452,10 @@ func main() {
 			}()
 		}
 
-		// Launch the session scavenger only when auto-expiration is enabled.
-		var chScavenger chan timedSession
-		if config.AutoExpire > 0 {
-			chScavenger = make(chan timedSession, 128)
-			go scavenger(chScavenger, &config)
-		}
+		// Launch the session scavenger to reap expired and retired sessions.
+		// Its ticker stays stopped whenever there are no tracked sessions.
+		chScavenger := make(chan timedSession, 128)
+		go scavenger(chScavenger)
 
 		// Instantiate a shared QPP pad if the feature is enabled.
 		var _Q_ *qpp.QuantumPermutationPad
@@ -497,6 +495,7 @@ type sessionPool struct {
 	smuxConfig  *smux.Config
 	block       kcp.BlockCrypt
 	chScavenger chan timedSession
+	dialFn      func() *smux.Session
 }
 
 func newSessionPool(config *Config, remoteMP *std.MultiPort, smuxConfig *smux.Config, block kcp.BlockCrypt, chScavenger chan timedSession) *sessionPool {
@@ -507,6 +506,9 @@ func newSessionPool(config *Config, remoteMP *std.MultiPort, smuxConfig *smux.Co
 		smuxConfig:  smuxConfig,
 		block:       block,
 		chScavenger: chScavenger,
+		dialFn: func() *smux.Session {
+			return waitConn(config, remoteMP, smuxConfig, block)
+		},
 	}
 }
 
@@ -565,28 +567,81 @@ func (p *sessionPool) getSession(preferredIdx int) (*smux.Session, int) {
 }
 
 // replaceSession replaces badSession in slotIdx if it is still the active
-// session, returning a fresh healthy session for retry.
-func (p *sessionPool) replaceSession(slotIdx int, badSession *smux.Session) *smux.Session {
+// session, retires the replaced session according to openErr, and returns a
+// fresh healthy session for retry.
+func (p *sessionPool) replaceSession(slotIdx int, badSession *smux.Session, openErr error) *smux.Session {
 	slot := &p.slots[slotIdx]
 	slot.mu.Lock()
-	defer slot.mu.Unlock()
 
 	if slot.session != badSession && p.isHealthyLocked(slot, time.Now()) {
-		return slot.session
+		sess := slot.session
+		slot.mu.Unlock()
+		return sess
 	}
-	return p.dialLocked(slot)
+
+	replaced := slot.session
+	slot.session = nil
+	if replaced != nil && replaced == badSession {
+		// Retire outside slot.mu before dialing so sockets and pooled
+		// compressors are released promptly even if reconnecting stalls.
+		go p.retireSession(replaced, openErr)
+	}
+
+	sess := p.dialLocked(slot)
+	slot.mu.Unlock()
+	return sess
+}
+
+// retireSession disposes of a session detached after an OpenStream failure.
+// Fatal transport errors close the session immediately so its UDP socket and
+// pooled compressors are reclaimed; graceful/transient errors (ErrGoAway,
+// ErrTimeout) let existing streams drain via the scavenger.
+func (p *sessionPool) retireSession(sess *smux.Session, cause error) {
+	if sess == nil || sess.IsClosed() {
+		return
+	}
+	if !errors.Is(cause, smux.ErrGoAway) && !errors.Is(cause, smux.ErrTimeout) {
+		sess.Close()
+		return
+	}
+	if p.chScavenger == nil {
+		if sess.NumStreams() == 0 {
+			sess.Close()
+		}
+		return
+	}
+	now := time.Now()
+	item := timedSession{
+		session:    sess,
+		expireAt:   now,
+		idleReapAt: now.Add(idleExpireGrace),
+	}
+	if p.config.ScavengeTTL > 0 {
+		item.killAt = now.Add(time.Duration(p.config.ScavengeTTL) * time.Second)
+		if item.idleReapAt.After(item.killAt) {
+			item.idleReapAt = item.killAt
+		}
+	}
+	p.chScavenger <- item
 }
 
 func (p *sessionPool) dialLocked(slot *sessionSlot) *smux.Session {
-	sess := waitConn(p.config, p.remoteMP, p.smuxConfig, p.block)
+	sess := p.dialFn()
 	now := time.Now()
 	slot.session = sess
-	if p.config.AutoExpire > 0 {
+	if p.config.AutoExpire > 0 && p.chScavenger != nil {
 		expireAt := now.Add(time.Duration(p.config.AutoExpire) * time.Second)
 		slot.expiryDate = expireAt
+		killAt := expireAt.Add(time.Duration(p.config.ScavengeTTL) * time.Second)
+		idleReapAt := expireAt.Add(idleExpireGrace)
+		if idleReapAt.After(killAt) {
+			idleReapAt = killAt
+		}
 		p.chScavenger <- timedSession{
-			session:  sess,
-			expireAt: expireAt,
+			session:    sess,
+			expireAt:   expireAt,
+			idleReapAt: idleReapAt,
+			killAt:     killAt,
 		}
 	}
 	return sess
@@ -663,7 +718,7 @@ func handleClient(_Q_ *qpp.QuantumPermutationPad, seed []byte, pool *sessionPool
 	if err != nil {
 		// Retry once on a freshly established session if the selected session
 		// closed or exhausted stream IDs between health check and OpenStream.
-		session = pool.replaceSession(slotIdx, session)
+		session = pool.replaceSession(slotIdx, session, err)
 		p2, err = session.OpenStream()
 		if err != nil {
 			if !quiet {
@@ -713,11 +768,39 @@ func checkError(err error) {
 }
 
 // timedSession annotates a smux session with its expiration deadlines.
+// A zero killAt disables forced TTL teardown and reaps only when idle.
 type timedSession struct {
 	session    *smux.Session
 	expireAt   time.Time
 	idleReapAt time.Time
 	killAt     time.Time
+}
+
+func earlierNonZero(a, b time.Time) time.Time {
+	if a.IsZero() {
+		return b
+	}
+	if b.IsZero() || a.Before(b) {
+		return a
+	}
+	return b
+}
+
+// upsertTimedSession adds item to sessionList or tightens deadlines if the same
+// session is already tracked (e.g., an auto-expiring session retired early).
+func upsertTimedSession(sessionList []timedSession, item timedSession) []timedSession {
+	if item.session == nil || item.session.IsClosed() {
+		return sessionList
+	}
+	for i := range sessionList {
+		if sessionList[i].session == item.session {
+			sessionList[i].expireAt = earlierNonZero(sessionList[i].expireAt, item.expireAt)
+			sessionList[i].idleReapAt = earlierNonZero(sessionList[i].idleReapAt, item.idleReapAt)
+			sessionList[i].killAt = earlierNonZero(sessionList[i].killAt, item.killAt)
+			return sessionList
+		}
+	}
+	return append(sessionList, item)
 }
 
 // scavengeSessions prunes closed, TTL-expired, and idle post-expiry sessions
@@ -728,7 +811,7 @@ func scavengeSessions(sessionList []timedSession, now time.Time) []timedSession 
 		s := sessionList[k]
 		if s.session.IsClosed() {
 			log.Println("scavenger: session normally closed:", s.session.LocalAddr())
-		} else if now.After(s.killAt) {
+		} else if !s.killAt.IsZero() && now.After(s.killAt) {
 			s.session.Close()
 			log.Println("scavenger: session closed due to ttl:", s.session.LocalAddr())
 		} else if !s.idleReapAt.IsZero() && now.After(s.idleReapAt) && s.session.NumStreams() == 0 {
@@ -742,30 +825,33 @@ func scavengeSessions(sessionList []timedSession, now time.Time) []timedSession 
 	return newList
 }
 
-// scavenger tracks expiring sessions received on ch and closes them after the
-// configured TTL elapses (or sooner once expired and idle).
-func scavenger(ch chan timedSession, config *Config) {
+// scavenger tracks expiring and retired sessions received on ch and closes them
+// after their deadlines elapse (or sooner once expired and idle).
+func scavenger(ch chan timedSession) {
 	ticker := time.NewTicker(scavengePeriod * time.Second)
+	ticker.Stop()
 	defer ticker.Stop()
+	var tickC <-chan time.Time
 	// Pre-allocate with reasonable capacity to reduce slice growth overhead
 	sessionList := make([]timedSession, 0, 16)
-	ttl := time.Duration(config.ScavengeTTL) * time.Second
 	for {
 		select {
 		case item := <-ch:
-			killAt := item.expireAt.Add(ttl)
-			idleReapAt := item.expireAt.Add(idleExpireGrace)
-			if idleReapAt.After(killAt) {
-				idleReapAt = killAt
+			sessionList = upsertTimedSession(sessionList, item)
+			if len(sessionList) > 0 && tickC == nil {
+				ticker.Reset(scavengePeriod * time.Second)
+				tickC = ticker.C
 			}
-			sessionList = append(sessionList, timedSession{
-				session:    item.session,
-				expireAt:   item.expireAt,
-				idleReapAt: idleReapAt,
-				killAt:     killAt,
-			})
-		case <-ticker.C:
+		case <-tickC:
 			sessionList = scavengeSessions(sessionList, time.Now())
+			if len(sessionList) == 0 {
+				ticker.Stop()
+				select {
+				case <-ticker.C:
+				default:
+				}
+				tickC = nil
+			}
 		}
 	}
 }
